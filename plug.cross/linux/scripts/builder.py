@@ -100,6 +100,11 @@ def build(toolchain_name=None, headless_test=False):
     if resolved_rustc:
         import hashlib
         for root, dirs, files in os.walk(src_plugins_dir):
+            # prune cargo companion crates (e.g. src_plugins/pYTB/proxy)
+            dirs[:] = [
+                d for d in dirs
+                if d != "proxy" and not os.path.exists(os.path.join(root, d, "Cargo.toml"))
+            ]
             for filename in files:
                 if not filename.endswith(".rs") or filename.startswith("."):
                     continue
@@ -128,11 +133,42 @@ def build(toolchain_name=None, headless_test=False):
                     with open(hash_file_path, "w") as hf:
                         hf.write(pterm_sha)
                     print(f"[WASM] Updated pTerm hardcoded trust hash: {pterm_sha}")
+                elif name == "pYTB-adblock":
+                    with open(out_wasm, "rb") as wf:
+                        wasm_bytes = wf.read()
+                    pytb_sha = hashlib.sha256(wasm_bytes).hexdigest()
+                    hash_file_path = os.path.join(RUST_APP_DIR, "pYTB_adblock_hash.txt")
+                    with open(hash_file_path, "w") as hf:
+                        hf.write(pytb_sha)
+                    with open(os.path.join(plugin_out_dir, f"{name}.integrity"), "w") as inf:
+                        inf.write(f'wasm_sha256 = "{pytb_sha}"\n')
+                    print(f"[WASM] Updated pYTB-adblock hardcoded trust hash: {pytb_sha}")
         
         src_toml = os.path.join(src_plugins_dir, "plugin.toml")
         dst_toml = os.path.join(plugins_dir, "plugin.toml")
         if os.path.exists(src_toml):
             shutil.copy2(src_toml, dst_toml)
+
+    proxy_dir = os.path.join(src_plugins_dir, "pYTB", "proxy")
+    proxy_manifest = os.path.join(proxy_dir, "Cargo.toml")
+    if os.path.exists(proxy_manifest):
+        print(f"\n[0.5] Building pYTB proxy ({tc['rust_target']})...")
+        run_command([resolved_cargo, "build", "--release", "--manifest-path", proxy_manifest, "--target", tc["rust_target"]], cwd=proxy_dir, env=env)
+        built_proxy = os.path.join(proxy_dir, "target", tc["rust_target"], "release", "proxy")
+        if not os.path.exists(built_proxy):
+            built_proxy = os.path.join(proxy_dir, "target", "release", "proxy")
+        if os.path.exists(built_proxy):
+            shutil.copy2(built_proxy, os.path.join(release_dir, "proxy"))
+            plugxel_bin = os.path.join(os.path.expanduser("~"), ".plugxel", "bin")
+            os.makedirs(plugxel_bin, exist_ok=True)
+            shutil.copy2(built_proxy, os.path.join(plugxel_bin, "proxy"))
+            kit_dir = os.path.join(plugins_dir, "pYTB-adblock")
+            os.makedirs(kit_dir, exist_ok=True)
+            build_data = os.path.join(proxy_dir, ".build_data")
+            kit_env = {**env, "PYTB_DATA_DIR": build_data}
+            run_command([built_proxy, "export-kit", kit_dir], cwd=proxy_dir, env=kit_env)
+            shutil.rmtree(build_data, ignore_errors=True)
+            print(f"[SUCCESS] Copied proxy & exported browser kit to {kit_dir}")
 
     print(f"\n[1] Building Rust Runtime ({toolchain_name})...")
     

@@ -75,7 +75,18 @@ fn verify_registry_signature(registry_path: &std::path::Path) -> Result<(), Stri
 }
 
 #[derive(serde::Deserialize)]
+pub struct CloudSuite {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub plugins: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
 pub struct CloudPlugin {
+    #[serde(default)]
+    pub suite: Option<String>,
     pub name: String,
     pub version: String,
     pub author: String,
@@ -90,6 +101,8 @@ pub struct CloudPlugin {
 #[derive(serde::Deserialize)]
 pub struct CloudRepo {
     pub repo_version: String,
+    #[serde(default)]
+    pub suites: std::collections::BTreeMap<String, CloudSuite>,
     pub plugins: Vec<CloudPlugin>,
 }
 
@@ -194,7 +207,8 @@ pub fn c_check(_args: *const i8) -> i32 {
                                 status_tag = " [Installed]".to_string();
                             }
                         }
-                        print_info(&format!("  [{}] {} v{} (author: {}) {}{}", hash, p.name, p.version, p.author, off_tag, status_tag));
+                        let suite_tag = p.suite.as_deref().map(|s| format!("[{}] ", s)).unwrap_or_default();
+                        print_info(&format!("  [{}] {}{} v{} (author: {}) {}{}", hash, suite_tag, p.name, p.version, p.author, off_tag, status_tag));
                         print_info(&format!("         -> {}", p.description));
                     }
                 }
@@ -290,5 +304,37 @@ mod tests {
         let repo = parsed.unwrap();
         assert_eq!(repo.plugins[0].name, "pTerm");
         assert_eq!(repo.plugins[0].sha256, None, "Missing sha256 field should deserialize to None");
+    }
+
+    #[test]
+    fn test_deserialize_registry_with_suite_group() {
+        let json_data = r#"{
+            "repo_version": "1.0.0",
+            "suites": {
+                "pYTB": {
+                    "name": "pYTB",
+                    "description": "YouTube plugin suite",
+                    "plugins": ["pYTB-adblock"]
+                }
+            },
+            "plugins": [
+                {
+                    "suite": "pYTB",
+                    "name": "pYTB-adblock",
+                    "author": "plugxel",
+                    "version": "1.0.0",
+                    "description": "YouTube adblocker",
+                    "official": true,
+                    "sha256": "abc123",
+                    "permissions_hash": "def456"
+                }
+            ]
+        }"#;
+
+        let repo: CloudRepo = serde_json::from_str(json_data).expect("suite registry must parse");
+        assert_eq!(repo.suites.get("pYTB").unwrap().plugins, vec!["pYTB-adblock"]);
+        assert_eq!(repo.plugins[0].suite.as_deref(), Some("pYTB"));
+        assert_eq!(repo.plugins[0].name, "pYTB-adblock");
+        assert_eq!(repo.plugins[0].version, "1.0.0");
     }
 }

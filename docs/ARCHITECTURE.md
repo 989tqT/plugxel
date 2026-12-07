@@ -26,12 +26,14 @@ The framework splits operations into two layers connected via C FFI:
 
 ## Command Routing & Permissions
 
-Inputs starting with `/` invoke built-in commands (e.g., `/tab` or `/plug`). Other inputs are dispatched to the WASM plugin owning the active tab.
+Inputs starting with `/` invoke built-in commands (e.g., `/tab` or `/plug`) or route to installed plugins matching that command name. Other inputs are dispatched to the WASM plugin owning the active tab.
 
-If a plugin requests access to sensitive FFI imports (such as `host_exec` to run local shell subprocesses, `get_env` to read environment variables, `net_post` for outbound HTTP, or `host_get_platform` to detect host OS), the runtime validates its manifest permissions list (`plugin.toml`) at load time (import validation) and again at call time (runtime gate) before delegating to the host OS.
+Unified manifests (`plugin.toml`) and registry indexes (`pluglists.json`) also support optional suite grouping metadata (`[suites.<name>]` / `"suites"` and `suite = "<name>"`) to organize multi-plugin collections without altering runtime command or SHA-256 loading semantics.
+
+If a plugin requests access to sensitive FFI imports (such as `host_exec` to spawn binaries resolved from CWD, executable sibling directory, `.plugxel/bin/`, or `PATH`; `get_env` to read environment variables; `net_post` for outbound HTTP; `host_get_platform` to detect host OS; or `fs_scoped` for isolated WASI `/data` storage), the runtime validates its manifest permissions list (`plugin.toml`) at load time (import validation) and again at call time (runtime gate) before delegating to the host OS.
 
 ### WASI Sandbox Enforcement
-The `wasi_snapshot_preview1` import namespace is **not** automatically exposed. Only an explicit allowlist of safe WASI functions is provided (see `plugin_mgr.rs:ALLOWED_WASI`). Dangerous syscalls (`path_open`, `sock_connect`, `proc_raise`, `random_get`, etc.) are blocked at module load time regardless of manifest.
+The `wasi_snapshot_preview1` import namespace is **not** exposed unrestrictedly. Only an explicit allowlist of WASI functions is bound (`plugin_mgr.rs`), with filesystem capability imports (`path_open`, `fd_seek`, `fd_fdstat_get`, `fd_prestat_*`) strictly confined to `/data` under `fs_scoped`. Dangerous syscalls (`sock_connect`, `proc_raise`, `path_symlink`, etc.) are blocked or fail-closed.
 
 ### Supply Chain Security
 Plugin registry (`pluglists.json`) is verified via minisign/Ed25519 signature (public key baked in binary) before any plugin metadata or hashes are trusted. Downloaded WASM is verified against registry-pinned SHA256.

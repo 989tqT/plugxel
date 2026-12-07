@@ -1,5 +1,24 @@
 # Changelog
 
+---
+
+## [Unreleased]
+
+### Added
+
+- Added a multi-plugin suite framework (`[suites.<name>]` and optional `suite` manifest field in `plugin.toml` / `pluglists.json`), wired through `plugin_mgr.rs` (`SuiteMetadata`, `TRUSTED_PLUGIN_HASHES` multi-entry trust validation, sibling & `.plugxel/bin/` resolution in `resolve_binary_path`) and `c_plug/check/mod.rs` (`CloudSuite`, suite-tagged registry output, and `test_deserialize_registry_with_suite_group`).
+- Added the `pYTB` YouTube plugin suite (`plug.app/rt/src_plugins/pYTB/`) and the official `pYTB-adblock` (`v1.0.0`) WASM control-plane plugin (`pYTB-adblock.rs`, `.mod_.rs`), opening a dedicated `pYTB-adblock`-owned Plugxel tab via `/pYTB-adblock`, recording scoped WASI breadcrumbs (`/data/pYTB_adblock_last_cmd.log`), and delegating engine commands to the native companion `proxy` binary via `host_exec`.
+- Added the standalone Rust HTTPS/PAC MITM companion daemon `proxy` (`v1.0.0`) under `plug.app/rt/src_plugins/pYTB/proxy/` with ECDSA P-256 local Root CA management, HTTP/3 `Alt-Svc` stripping, pre-parse HTML/JSON ad sanitization, CSP-nonce-aware stealth `MAIN` scriptlets, SABR/SSAI scrubbing, SponsorBlock SHA-256 k-anonymity lookup, SSRF-guarded `CONNECT` tunneling, PAC proxy toggles, and standalone `.user.js` + MV3 WebExtension export.
+- Updated `tests/build_utils.py` (`--crate-name` hyphen sanitization for WASM cdylib plugins) and Windows/Linux `plug.cross/*/scripts/builder.py` orchestrators to exclude companion Cargo subcrates (such as `pYTB/proxy`) from standalone WASM scans, build/stage `proxy` binaries, export `plugins/pYTB-adblock` browser kits, and write TOML-formatted `.integrity` + trust hash artifacts.
+- Added [docs/plugins/catalog/pYTB-adblock.md](docs/plugins/catalog/pYTB-adblock.md) and updated [docs/plugins/README.md](docs/plugins/README.md) with the `pYTB` / `pYTB-adblock` catalog index entry.
+
+### Fixed
+
+- Removed a stray NUL (`\x00`) byte in `.gitignore` and ignored companion plugin Cargo `target/` and `.build_data/` directories under `plug.app/rt/src_plugins/`.
+- Fixed typos in `docs/BUILD.md` (`plugxelxel` -> `plugxel`) and `docs/TESTING_SYSTEM.md` (`plugxelxel` -> `plugxel`).
+
+---
+
 ## [0.1.2a] - 2026-10-08
 
 ### Fixed

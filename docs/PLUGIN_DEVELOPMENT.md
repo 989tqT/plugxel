@@ -33,11 +33,17 @@ pub extern "C" fn run() {
 Permissions must be explicitly requested to call sensitive host FFI imports:
 
 ```toml
+[suites.my_suite]
+name = "my_suite"
+description = "Optional suite grouping"
+plugins = ["my_plugin"]
+
 [[plugin]]
+suite = "my_suite"       # Optional parent suite grouping
 name = "my_plugin"
 version = "1.0.0"
 author = "Dev"
-api_version = "xxx"
+api_version = "0.1.2a"
 permissions = [
   "host_exec",           # Spawning local commands (allowlist-only, no shell)
   "host_add_tab",        # Spawning new tabs
@@ -49,6 +55,8 @@ permissions = [
   "fs_scoped"            # Scoped filesystem capability (preopened /data storage)
 ]
 ```
+
+> Companion native Rust crates placed under a plugin directory containing their own `Cargo.toml` are automatically excluded by the WASM scanner and built as native companion binaries.
 
 ---
 
@@ -74,7 +82,7 @@ rustc --target wasm32-unknown-unknown \
 ## Security Notes
 
 ### WASI Imports
-The runtime **does not** expose the full WASI preview1 API. Only a safe subset is available (stdin/stdout/stderr, clocks, args, env stubs). Attempting to import blocked WASI functions (`path_open`, `sock_connect`, `proc_raise`, etc.) will cause plugin load failure.
+The runtime **does not** expose the full WASI preview1 API. Safe base imports (stdio descriptors, clocks, args, env stubs) are available, while capability-gated storage imports (`path_open`, `fd_seek`, `fd_fdstat_get`, `fd_prestat_*`, etc.) require `"fs_scoped"` in `permissions` and are confined to `/data`. Blocked/unsupported imports (`sock_connect`, `proc_raise`, `path_symlink`, etc.) fail load validation or return stubs.
 
 ### Command Execution (`host_exec`)
 - No shell interpretation: commands run via `execvp`/`CreateProcess` with argv array directly

@@ -29,10 +29,10 @@
 - Imports: `host_exec`, `host_add_tab`, `host_set_tab_owner`, `host_get_tab_label`, `host_get_platform`, `get_env`, `net_post`, `print_info`, `print_error`, `get_args`
 
 **WASI namespace** (`wasi_snapshot_preview1.*`):
-- **Explicit allowlist only** (see `plugin_mgr.rs:ALLOWED_WASI`)
-- Capability-Gated (`fs_scoped` manifest permission required): `path_open`, `path_create_directory`, `path_remove_directory`, `path_unlink_file`, `path_readlink`, `path_filestat_get`, `path_filestat_set_times`, `path_rename`
+- **Explicit allowlist only** (`wasi_snapshot_preview1` gated bindings in `plugin_mgr.rs`)
+- Capability-Gated (`fs_scoped` manifest permission required): `path_open`, `path_create_directory`, `path_remove_directory`, `path_unlink_file`, `path_readlink`, `path_filestat_get`, `path_filestat_set_times`, `path_rename`, `fd_prestat_get`, `fd_prestat_dir_name`, `fd_seek`, `fd_fdstat_get`
 - Blocked / Denied: Arbitrary `path_symlink`, `path_link`, `sock_connect`, `sock_bind`, `sock_listen`, `sock_accept`, `proc_raise`, `random_get` (stubbed), etc.
-- Allowed: `fd_write`/`fd_read` (stdout/stderr only), `proc_exit`, `clock_time_get`, `args_*`, `environ_*` (stubs), `poll_oneoff`, `sched_yield`, `sock_*` (stubs returning ENOSYS)
+- Base Allowed: `fd_read`/`fd_write`/`fd_close`, `proc_exit`, `clock_time_get`, `args_*`, `environ_*` (stubs), `poll_oneoff`, `sched_yield`, `sock_*` (stubs returning ENOSYS)
 
 ### 3. Runtime Gates (Call Time)
 Each sensitive import re-checks permission before executing:
@@ -45,7 +45,7 @@ if !env_data.permissions.iter().any(|p| p == "host_exec") {
 
 ### 4. Command Execution Hardening (`host_exec`)
 - **No shell**: Direct `Command::new(exe).args(args)` — no `cmd /c`, `sh -c`
-- **Allowlist-only**: Manifest `allowed_commands` with canonical path + args regex
+- **Trust tier separation**: Compile-time trusted built-in plugins matching `TRUSTED_PLUGIN_HASHES` resolve companion binaries (`resolve_binary_path()`, checking CWD, executable sibling directory, `.plugxel/bin/`, and `PATH`); untrusted/third-party plugins remain strictly bound to manifest `allowed_commands` (canonical path + args regex) and banned-shell rejections.
 - **Path canonicalization**: `resolve_binary_path()` → `fs::canonicalize()`
 - **No blacklist**: Blacklists are bypassable; removed entirely
 

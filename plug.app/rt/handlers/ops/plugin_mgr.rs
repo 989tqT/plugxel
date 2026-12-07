@@ -44,12 +44,23 @@ pub struct AllowedCommand {
 
 #[derive(Deserialize, Clone, Debug)]
 pub struct Manifest {
+    #[serde(default)]
+    pub suite: Option<String>,
     pub name: String,
     pub version: String,
     pub author: String,
     pub api_version: String,
     pub permissions: Vec<String>,
     pub allowed_commands: Option<Vec<AllowedCommand>>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct SuiteMetadata {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub plugins: Vec<String>,
 }
 
 fn resolve_binary_path(exe: &str) -> Option<PathBuf> {
@@ -65,6 +76,24 @@ fn resolve_binary_path(exe: &str) -> Option<PathBuf> {
         }
     }
     
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(dir) = exe_path.parent() {
+            let sibling = dir.join(exe);
+            if sibling.exists() {
+                return fs::canonicalize(sibling).ok();
+            }
+        }
+    }
+
+    if let Some(plug_dir) = crate::ops::utils::get_plugins_dir() {
+        if let Some(root) = plug_dir.parent() {
+            let bin_candidate = root.join("bin").join(exe);
+            if bin_candidate.exists() {
+                return fs::canonicalize(bin_candidate).ok();
+            }
+        }
+    }
+
     if let Ok(paths) = std::env::var("PATH") {
         for p in std::env::split_paths(&paths) {
             let bin_path = p.join(exe);
@@ -85,12 +114,15 @@ fn resolve_binary_path(exe: &str) -> Option<PathBuf> {
 }
 
 static TRUSTED_PLUGIN_HASHES: &[&str] = &[
-    include_str!("../../pterm_hash.txt")
+    include_str!("../../pterm_hash.txt"),
+    include_str!("../../pYTB_adblock_hash.txt"),
 ];
 
 #[derive(Deserialize, Clone, Debug)]
 pub struct PluginManifest {
     pub plugin: Vec<Manifest>,
+    #[serde(default)]
+    pub suites: std::collections::BTreeMap<String, SuiteMetadata>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -491,7 +523,10 @@ fn load_plugin(wasm_path: &Path, manifest: &Manifest, hash: &str) -> Result<(), 
     let sha256_hex = crate::ops::utils::calculate_buffer_sha256(&wasm_bytes);
 
     let mut is_trusted = false;
-    if TRUSTED_PLUGIN_HASHES.iter().any(|h| h.trim() == sha256_hex) {
+    if TRUSTED_PLUGIN_HASHES.iter().any(|h| {
+        let trimmed = h.trim();
+        !trimmed.is_empty() && trimmed == sha256_hex
+    }) {
         is_trusted = true;
     }
 

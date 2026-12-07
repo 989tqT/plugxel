@@ -65,6 +65,12 @@ def build_rust_plugins(tools, env):
     for f in src_plugins_dir.rglob("*.rs"):
         if f.stem.startswith("."):
             continue
+        rel_parts = f.relative_to(src_plugins_dir).parts
+        # skip cargo companion crates such as src_plugins/pYTB/proxy
+        if "proxy" in rel_parts[:-1]:
+            continue
+        if any((p / "Cargo.toml").exists() for p in f.parents if src_plugins_dir in p.parents):
+            continue
         
         name = f.stem
         hash_val = hashlib.md5(name.encode()).hexdigest()[:8]
@@ -92,12 +98,48 @@ def build_rust_plugins(tools, env):
             with open(hash_file_path, "w", encoding="utf-8") as hf:
                 hf.write(canonical_hash)
             print(f"[WASM] Set pTerm hardcoded trust hash: {canonical_hash}")
+        elif name == "pYTB-adblock":
+            computed_sha = hashlib.sha256(out_wasm.read_bytes()).hexdigest()
+            hash_file_path = RUST_DIR / "pYTB_adblock_hash.txt"
+            with open(hash_file_path, "w", encoding="utf-8") as hf:
+                hf.write(computed_sha)
+            with open(plugin_out_dir / f"{name}.integrity", "w", encoding="utf-8") as inf:
+                inf.write(f'wasm_sha256 = "{computed_sha}"\n')
+            print(f"[WASM] Set pYTB-adblock trust hash: {computed_sha}")
 
     src_toml = src_plugins_dir / "plugin.toml"
     dst_toml = PLUGINS_DIR / "plugin.toml"
     if src_toml.exists():
         shutil.copy2(src_toml, dst_toml)
         print("[SUCCESS] Copied plugin.toml")
+
+def build_pYTB_proxy(rust_target, arch, tools, env):
+    proxy_dir = RUST_DIR / "src_plugins" / "pYTB" / "proxy"
+    manifest_path = proxy_dir / "Cargo.toml"
+    if not manifest_path.exists():
+        return
+    print(f"\n=== Building pYTB proxy ({rust_target}) ===")
+    cargo_exe = tools.get("cargo", "cargo")
+    run_cmd([cargo_exe, "build", "--release", "--manifest-path", str(manifest_path), "--target", rust_target], cwd=proxy_dir, env=env)
+    built_exe = proxy_dir / "target" / rust_target / "release" / "proxy.exe"
+    if not built_exe.exists():
+        built_exe = proxy_dir / "target" / "release" / "proxy.exe"
+    if built_exe.exists():
+        release_dir = RELEASE_DIR_BASE / arch
+        release_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(built_exe, release_dir / "proxy.exe")
+        sys_drive = os.environ.get("SystemDrive", "C:")
+        if sys_drive.endswith(":"):
+            sys_drive += "\\"
+        plugxel_bin_dir = Path(sys_drive) / ".plugxel" / "bin"
+        plugxel_bin_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(built_exe, plugxel_bin_dir / "proxy.exe")
+        kit_dir = PLUGINS_DIR / "pYTB-adblock"
+        kit_dir.mkdir(parents=True, exist_ok=True)
+        kit_env = {**env, "PYTB_DATA_DIR": str(proxy_dir / ".build_data")}
+        run_cmd([str(built_exe), "export-kit", str(kit_dir)], cwd=proxy_dir, env=kit_env)
+        shutil.rmtree(proxy_dir / ".build_data", ignore_errors=True)
+        print(f"[SUCCESS] Copied proxy.exe & exported browser kit to {kit_dir}")
 
 def build_rust_core(target, tools, env, start_time):
     print(f"\n=== Building Rust Core ({target}) ===")
@@ -212,6 +254,7 @@ def main():
     
     rust_target = tc_config.get("rust_target", "x86_64-pc-windows-gnu")
     run_cmd(["rustup", "target", "add", rust_target], check=False, env=env)
+    build_pYTB_proxy(rust_target, arch, tools, env)
     rust_lib_path = build_rust_core(rust_target, tools, env, start_time)
     
     generate_rc()

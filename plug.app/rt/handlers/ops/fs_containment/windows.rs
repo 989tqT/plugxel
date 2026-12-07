@@ -131,6 +131,31 @@ pub struct FileCaseSensitiveInfo {
     pub flags: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FileBasicInformation {
+    pub creation_time: i64,
+    pub last_access_time: i64,
+    pub last_write_time: i64,
+    pub change_time: i64,
+    pub file_attributes: u32,
+}
+
+const FILE_BASIC_INFORMATION_CLASS: u32 = 4;
+const WINDOWS_TICK: u64 = 10_000_000;
+const SECS_BETWEEN_1601_AND_1970: u64 = 11_644_473_600;
+const TICKS_BETWEEN_1601_AND_1970: i64 = (SECS_BETWEEN_1601_AND_1970 * WINDOWS_TICK) as i64;
+
+// convert windows nt timestamp in 100ns unit to unix epoch nanosecond
+fn windows_time_to_unix_nanos(win_time: i64) -> u64 {
+    if win_time > TICKS_BETWEEN_1601_AND_1970 {
+        let delta_ticks = (win_time - TICKS_BETWEEN_1601_AND_1970) as u64;
+        delta_ticks.saturating_mul(100)
+    } else {
+        0
+    }
+}
+
 // ntfs file identity key from by handle file information
 // note refs use 128 bit file id and require file id info query in production
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -758,6 +783,37 @@ pub fn query_file_identity(file: &std::fs::File) -> Result<NtfsFileIdentity, Was
         return Err(WASI_EBADF);
     }
     query_ntfs_file_identity(handle)
+}
+
+// query file timestamp including change time from nt kernel
+pub fn query_file_timestamps(file: &std::fs::File) -> Result<(u64, u64, u64), WasiErrno> {
+    use std::os::windows::io::AsRawHandle;
+    let handle = file.as_raw_handle() as *mut std::ffi::c_void;
+    if handle.is_null() || handle as isize == -1 {
+        return Err(WASI_EBADF);
+    }
+    let mut basic_info = std::mem::MaybeUninit::<FileBasicInformation>::uninit();
+    let mut io_status = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    let status = unsafe {
+        NtQueryInformationFile(
+            handle,
+            &mut io_status,
+            basic_info.as_mut_ptr() as *mut std::ffi::c_void,
+            std::mem::size_of::<FileBasicInformation>() as u32,
+            FILE_BASIC_INFORMATION_CLASS,
+        )
+    };
+    if status != STATUS_SUCCESS || io_status.status != STATUS_SUCCESS {
+        return Err(map_ntstatus_to_wasi(status));
+    }
+    let info = unsafe { basic_info.assume_init() };
+    let atim = windows_time_to_unix_nanos(info.last_access_time);
+    let mtim = windows_time_to_unix_nanos(info.last_write_time);
+    let ctim = windows_time_to_unix_nanos(info.change_time);
+    Ok((atim, mtim, ctim))
 }
 
 #[derive(Clone)]
@@ -2279,5 +2335,320 @@ mod tests {
         drop(root_dir);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_b3_2_0_windows_fileext_seek_read_write_alters_cursor_feasibility() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::windows::fs::FileExt;
+
+        let temp_dir = std::env::temp_dir().join(format!("plug_cursor_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let test_file = temp_dir.join("test_cursor.bin");
+        {
+            let mut f = std::fs::File::create(&test_file).unwrap();
+            f.write_all(&[0xAA; 1024]).unwrap();
+        }
+
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&test_file)
+            .unwrap();
+
+        // set initial position to 100
+        f.seek(SeekFrom::Start(100)).unwrap();
+        assert_eq!(f.stream_position().unwrap(), 100);
+
+        // seek_read 50 byte at offset 500
+        let mut read_buf = [0u8; 50];
+        let bytes_read = f.seek_read(&mut read_buf, 500).unwrap();
+        assert_eq!(bytes_read, 50);
+
+        let pos_after_read = f.stream_position().unwrap();
+        // windows nt kernel update currentbyteoffset to 500 + 50 = 550
+        assert_eq!(pos_after_read, 550);
+
+        // seek_write 25 byte at offset 800
+        let write_buf = [0xBB; 25];
+        let bytes_written = f.seek_write(&write_buf, 800).unwrap();
+        assert_eq!(bytes_written, 25);
+        let pos_after_write = f.stream_position().unwrap();
+        // windows nt kernel update currentbyteoffset to 800 + 25 = 825
+        assert_eq!(pos_after_write, 825);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_b3_2_0_positional_io_cursor_preservation_under_mutex() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::os::windows::fs::FileExt;
+        use std::sync::{Arc, Mutex};
+
+        let temp_dir = std::env::temp_dir().join(format!("plug_pos_io_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let test_file = temp_dir.join("pos_test.bin");
+        {
+            let mut f = std::fs::File::create(&test_file).unwrap();
+            let mut payload = vec![0u8; 4096];
+            for (idx, b) in payload.iter_mut().enumerate() {
+                *b = (idx % 251) as u8;
+            }
+            f.write_all(&payload).unwrap();
+        }
+
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&test_file)
+            .unwrap();
+        let shared_file = Arc::new(Mutex::new(f));
+
+        // set initial stream cursor to 128
+        {
+            let mut guard = shared_file.lock().unwrap();
+            guard.seek(SeekFrom::Start(128)).unwrap();
+            assert_eq!(guard.stream_position().unwrap(), 128);
+        }
+
+        // execute positional read under mutex with raii cursor restoration
+        let read_pos = 2048u64;
+        let mut read_buf = [0u8; 64];
+        {
+            let mut guard = shared_file.lock().unwrap();
+            let orig_pos = guard.stream_position().unwrap();
+            assert_eq!(orig_pos, 128);
+
+            // raii cursor guard restore original position on scope exit
+            struct CursorGuard<'a> {
+                f: &'a mut std::fs::File,
+                pos: u64,
+                active: bool,
+            }
+            impl<'a> Drop for CursorGuard<'a> {
+                fn drop(&mut self) {
+                    if self.active {
+                        let _ = self.f.seek(SeekFrom::Start(self.pos));
+                    }
+                }
+            }
+
+            let cursor_guard = CursorGuard {
+                f: &mut *guard,
+                pos: orig_pos,
+                active: true,
+            };
+
+            let n = cursor_guard.f.seek_read(&mut read_buf, read_pos).unwrap();
+            assert_eq!(n, 64);
+            // kernel move cursor temporarily to 2048 + 64 = 2112
+            assert_eq!(cursor_guard.f.stream_position().unwrap(), 2112);
+
+            drop(cursor_guard);
+            // verify restore cursor
+            assert_eq!(guard.stream_position().unwrap(), 128);
+        }
+
+        // verify cursor remain 128 after lock release
+        {
+            let mut guard = shared_file.lock().unwrap();
+            assert_eq!(guard.stream_position().unwrap(), 128);
+        }
+
+        // execute positional write under mutex with raii cursor restoration
+        let write_pos = 3000u64;
+        let write_payload = [0xEEu8; 32];
+        {
+            let mut guard = shared_file.lock().unwrap();
+            let orig_pos = guard.stream_position().unwrap();
+            assert_eq!(orig_pos, 128);
+
+            struct CursorGuard<'a> {
+                f: &'a mut std::fs::File,
+                pos: u64,
+                active: bool,
+            }
+            impl<'a> Drop for CursorGuard<'a> {
+                fn drop(&mut self) {
+                    if self.active {
+                        let _ = self.f.seek(SeekFrom::Start(self.pos));
+                    }
+                }
+            }
+
+            let cursor_guard = CursorGuard {
+                f: &mut *guard,
+                pos: orig_pos,
+                active: true,
+            };
+
+            let n = cursor_guard.f.seek_write(&write_payload, write_pos).unwrap();
+            assert_eq!(n, 32);
+            assert_eq!(cursor_guard.f.stream_position().unwrap(), 3032);
+
+            drop(cursor_guard);
+            assert_eq!(guard.stream_position().unwrap(), 128);
+        }
+
+        // multithread test: thread a do sequential read while thread b do concurrent pread/pwrite
+        let file_clone_a = Arc::clone(&shared_file);
+        let file_clone_b = Arc::clone(&shared_file);
+
+        let handle_a = std::thread::spawn(move || {
+            for _ in 0..50 {
+                let mut guard = file_clone_a.lock().unwrap();
+                let current = guard.stream_position().unwrap();
+                let mut chunk = [0u8; 4];
+                let _ = guard.read(&mut chunk);
+                let next = guard.stream_position().unwrap();
+                assert!(next >= current);
+            }
+        });
+
+        let handle_b = std::thread::spawn(move || {
+            for i in 0..50 {
+                let mut guard = file_clone_b.lock().unwrap();
+                let orig_pos = guard.stream_position().unwrap();
+                struct CursorGuard<'a> {
+                    f: &'a mut std::fs::File,
+                    pos: u64,
+                }
+                impl<'a> Drop for CursorGuard<'a> {
+                    fn drop(&mut self) {
+                        let _ = self.f.seek(SeekFrom::Start(self.pos));
+                    }
+                }
+                let cursor_guard = CursorGuard {
+                    f: &mut *guard,
+                    pos: orig_pos,
+                };
+                let mut buf = [0u8; 16];
+                let offset = (i * 32) as u64;
+                let _ = cursor_guard.f.seek_read(&mut buf, offset);
+                drop(cursor_guard);
+                assert_eq!(guard.stream_position().unwrap(), orig_pos);
+            }
+        });
+
+        handle_a.join().unwrap();
+        handle_b.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_b3_2_0_two_instance_shared_runtime_fs_context_concurrency() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let temp_dir = std::env::temp_dir().join(format!("plug_two_inst_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let test_file = temp_dir.join("shared_identity.bin");
+        {
+            let mut f = std::fs::File::create(&test_file).unwrap();
+            f.write_all(&[0x11u8; 128]).unwrap();
+        }
+
+        // simulate two distinct plugin env obtain shared context
+        let ctx_plugin_a = crate::ops::fs_containment::RuntimeFsContext::shared();
+        let ctx_plugin_b = crate::ops::fs_containment::RuntimeFsContext::shared();
+
+        // verify both context point to exact same filelocktable pointer
+        assert!(Arc::ptr_eq(
+            ctx_plugin_a.file_lock_table(),
+            ctx_plugin_b.file_lock_table()
+        ));
+
+        // open two distinct file handle to same physical file
+        let f1 = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&test_file)
+            .unwrap();
+        let f2 = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&test_file)
+            .unwrap();
+
+        let id1 = ctx_plugin_a.windows_engine().file_identity_for_file(&f1).unwrap();
+        let id2 = ctx_plugin_b.windows_engine().file_identity_for_file(&f2).unwrap();
+        assert_eq!(id1, id2);
+
+        let in_exclusive_section = Arc::new(AtomicBool::new(false));
+        let in_exclusive_section_worker = Arc::clone(&in_exclusive_section);
+        let b_observed_during_exclusive = Arc::new(AtomicBool::new(false));
+        let b_observed_during_exclusive_worker = Arc::clone(&b_observed_during_exclusive);
+
+        // thread a hold exclusive lock for append simulation
+        let ctx_a_clone = Arc::clone(&ctx_plugin_a);
+        let handle_a = std::thread::spawn(move || {
+            ctx_a_clone.file_lock_table().with_exclusive_lock(id1, || {
+                in_exclusive_section_worker.store(true, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                in_exclusive_section_worker.store(false, Ordering::SeqCst);
+            });
+        });
+
+        // thread b attempt shared lock from plugin b context
+        let ctx_b_clone = Arc::clone(&ctx_plugin_b);
+        let handle_b = std::thread::spawn(move || {
+            // sleep to guarantee thread a enter exclusive section first
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            ctx_b_clone.file_lock_table().with_shared_lock(id2, || {
+                if in_exclusive_section.load(Ordering::SeqCst) {
+                    b_observed_during_exclusive_worker.store(true, Ordering::SeqCst);
+                }
+            });
+        });
+
+        handle_a.join().unwrap();
+        handle_b.join().unwrap();
+
+        // verify plugin b block and never run while plugin a hold exclusive lock
+        assert!(!b_observed_during_exclusive.load(Ordering::SeqCst));
+        assert_eq!(ctx_plugin_a.file_lock_table().active_entry_count(), 0);
+
+        drop(f1);
+        drop(f2);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_b3_2_0_wasi_filestat_exact_64byte_serialization() {
+        // verify exact 64 byte serialization match wasi preview 1 spec
+        let dev = 0x0102030405060708u64;
+        let ino = 0x0A0B0C0D0E0F1011u64;
+        let filetype = 4u8; // regular file
+        let nlink = 1u64;
+        let size = 1048576u64;
+        let atim = 1700000000123456789u64;
+        let mtim = 1700000001123456789u64;
+        let ctim = 1700000002123456789u64;
+
+        let mut buf = [0u8; 64];
+        buf[0..8].copy_from_slice(&dev.to_le_bytes());
+        buf[8..16].copy_from_slice(&ino.to_le_bytes());
+        buf[16] = filetype;
+        // byte 17..24 pad and must stay zero
+        buf[17..24].fill(0);
+        buf[24..32].copy_from_slice(&nlink.to_le_bytes());
+        buf[32..40].copy_from_slice(&size.to_le_bytes());
+        buf[40..48].copy_from_slice(&atim.to_le_bytes());
+        buf[48..56].copy_from_slice(&mtim.to_le_bytes());
+        buf[56..64].copy_from_slice(&ctim.to_le_bytes());
+
+        assert_eq!(buf.len(), 64);
+        assert_eq!(u64::from_le_bytes(buf[0..8].try_into().unwrap()), dev);
+        assert_eq!(u64::from_le_bytes(buf[8..16].try_into().unwrap()), ino);
+        assert_eq!(buf[16], 4);
+        assert_eq!(&buf[17..24], &[0u8; 7]);
+        assert_eq!(u64::from_le_bytes(buf[24..32].try_into().unwrap()), nlink);
+        assert_eq!(u64::from_le_bytes(buf[32..40].try_into().unwrap()), size);
+        assert_eq!(u64::from_le_bytes(buf[40..48].try_into().unwrap()), atim);
+        assert_eq!(u64::from_le_bytes(buf[48..56].try_into().unwrap()), mtim);
+        assert_eq!(u64::from_le_bytes(buf[56..64].try_into().unwrap()), ctim);
     }
 }

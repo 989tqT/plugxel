@@ -23,6 +23,7 @@ pub const WASI_ENOSYS: i32 = 52;
 pub const WASI_ENOTDIR: i32 = 54;
 pub const WASI_ENOTEMPTY: i32 = 55;
 pub const WASI_ENOTSUP: i32 = 58;
+pub const WASI_EOVERFLOW: i32 = 61;
 pub const WASI_EPERM: i32 = 63;
 pub const WASI_EROFS: i32 = 69;
 pub const WASI_EXDEV: i32 = 75;
@@ -297,16 +298,31 @@ impl DescriptorFlags {
         }
     }
 
-    // fdflag actually honored by active runtime io path
-    // empty until b3.2 wire append into fd_write path
-    pub const RUNTIME_SUPPORTED: u16 = 0;
+    // primitive capability support by internal descriptor engine
+    pub const PRIMITIVE_SUPPORTED: u16 = Self::APPEND;
 
-    // validate fdflag at syscall boundary and reject protocol valid but unhonored flag
+    // fdflag actually honor by active runtime syscall path in plugin_mgr.rs
+    // append is supported in b3.2.2 with exclusive append locking
+    pub const RUNTIME_SUPPORTED: u16 = Self::APPEND;
+
+    // validate fdflag at syscall boundary and reject protocol valid but unhonor flag
     pub const fn from_raw_runtime_supported(raw: u16) -> Result<Self, WasiErrno> {
         if (raw & !Self::ALL_VALID) != 0 {
             return Err(WASI_EINVAL);
         }
         if (raw & !Self::RUNTIME_SUPPORTED) != 0 {
+            return Err(WASI_ENOTSUP);
+        }
+        Ok(Self(raw))
+    }
+
+    // validate fdflag for internal primitive test
+    #[cfg(test)]
+    pub const fn from_raw_primitive_supported(raw: u16) -> Result<Self, WasiErrno> {
+        if (raw & !Self::ALL_VALID) != 0 {
+            return Err(WASI_EINVAL);
+        }
+        if (raw & !Self::PRIMITIVE_SUPPORTED) != 0 {
             return Err(WASI_ENOTSUP);
         }
         Ok(Self(raw))
@@ -552,6 +568,94 @@ pub enum DescriptorKind {
     },
 }
 
+// platform specific positional read helper
+fn platform_seek_read(file: &std::fs::File, buf: &mut [u8], offset: u64) -> Result<usize, WasiErrno> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        file.seek_read(buf, offset).map_err(|_| WASI_EIO)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_at(buf, offset).map_err(|_| WASI_EIO)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (file, buf, offset);
+        Err(WASI_ENOSYS)
+    }
+}
+
+// platform specific positional write helper
+fn platform_seek_write(file: &std::fs::File, buf: &[u8], offset: u64) -> Result<usize, WasiErrno> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        file.seek_write(buf, offset).map_err(|_| WASI_EIO)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_at(buf, offset).map_err(|_| WASI_EIO)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (file, buf, offset);
+        Err(WASI_ENOSYS)
+    }
+}
+
+// raii cursor guard with explicit error report and unwind fallback
+pub struct CursorGuard<'a> {
+    pub file: &'a mut std::fs::File,
+    pub orig_pos: u64,
+    pub active: bool,
+}
+
+impl<'a> CursorGuard<'a> {
+    pub fn new(file: &'a mut std::fs::File, orig_pos: u64) -> Self {
+        Self {
+            file,
+            orig_pos,
+            active: true,
+        }
+    }
+
+    // explicitly restore original file cursor and report error
+    pub fn restore(mut self) -> Result<(), WasiErrno> {
+        self.active = false;
+        use std::io::{Seek, SeekFrom};
+        self.file
+            .seek(SeekFrom::Start(self.orig_pos))
+            .map(|_| ())
+            .map_err(|_| WASI_EIO)
+    }
+
+    // restore cursor with fault injection seam for test
+    #[cfg(test)]
+    pub fn restore_with_fault_injection(mut self, inject_fault: bool) -> Result<(), WasiErrno> {
+        self.active = false;
+        if inject_fault {
+            return Err(WASI_EIO);
+        }
+        use std::io::{Seek, SeekFrom};
+        self.file
+            .seek(SeekFrom::Start(self.orig_pos))
+            .map(|_| ())
+            .map_err(|_| WASI_EIO)
+    }
+}
+
+impl<'a> Drop for CursorGuard<'a> {
+    fn drop(&mut self) {
+        if self.active {
+            use std::io::{Seek, SeekFrom};
+            let _ = self.file.seek(SeekFrom::Start(self.orig_pos));
+        }
+    }
+}
+
 // runtime descriptor state managed via arc in descriptor table
 // capability right linearize at single packed atomicu64 load on syscall entry
 pub struct DescriptorState {
@@ -646,6 +750,13 @@ impl DescriptorState {
         self.fd_flags
             .store(validated.0, std::sync::atomic::Ordering::Release);
         Ok(())
+    }
+
+    // set fdflag for internal primitive test without expose capability to guest
+    #[cfg(test)]
+    pub fn set_fd_flags_for_test(&self, flags: DescriptorFlags) {
+        self.fd_flags
+            .store(flags.0, std::sync::atomic::Ordering::Release);
     }
 
     // snapshot wasi preview 1 fdstat metadata for descriptor
@@ -750,7 +861,8 @@ impl DescriptorState {
         }
     }
 
-    // execute sequential write closure under exclusive file lock then descriptor mutex
+    // execute sequential write closure under file lock then descriptor mutex
+    // use exclusive lock when append flag set and shared lock otherwise
     pub fn write_with_lock<F, R>(&self, ctx: &RuntimeFsContext, f: F) -> Result<R, WasiErrno>
     where
         F: FnOnce(&mut std::fs::File) -> Result<R, WasiErrno>,
@@ -759,6 +871,7 @@ impl DescriptorState {
         if !current_rights.base.permits_write() {
             return Err(WASI_ENOTCAPABLE);
         }
+        let is_append = self.fd_flags().contains(DescriptorFlags::APPEND);
         match &self.kind {
             DescriptorKind::RegularFile {
                 file,
@@ -767,16 +880,397 @@ impl DescriptorState {
             } => {
                 #[cfg(windows)]
                 {
-                    ctx.file_lock_table().with_exclusive_lock(*file_id, || {
-                        let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
-                        f(&mut guard)
-                    })
+                    if is_append {
+                        ctx.file_lock_table().with_exclusive_lock(*file_id, || {
+                            let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
+                            use std::io::{Seek, SeekFrom};
+                            guard.seek(SeekFrom::End(0)).map_err(|_| WASI_EIO)?;
+                            f(&mut guard)
+                        })
+                    } else {
+                        ctx.file_lock_table().with_shared_lock(*file_id, || {
+                            let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
+                            f(&mut guard)
+                        })
+                    }
                 }
                 #[cfg(not(windows))]
                 {
                     let _ = ctx;
                     let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
+                    if is_append {
+                        use std::io::{Seek, SeekFrom};
+                        guard.seek(SeekFrom::End(0)).map_err(|_| WASI_EIO)?;
+                    }
                     f(&mut guard)
+                }
+            }
+            DescriptorKind::PreopenDir { .. } | DescriptorKind::Directory { .. } => {
+                Err(WASI_EBADF)
+            }
+        }
+    }
+
+    // execute sequential vectored read under shared file lock then descriptor mutex
+    // advance cursor by total byte read and stop on short read or eof
+    pub fn read_vectored_with_lock(
+        &self,
+        ctx: &RuntimeFsContext,
+        bufs: &mut [&mut [u8]],
+    ) -> Result<usize, WasiErrno> {
+        let current_rights = self.rights();
+        if !current_rights.base.permits_read() {
+            return Err(WASI_ENOTCAPABLE);
+        }
+        match &self.kind {
+            DescriptorKind::RegularFile {
+                file,
+                #[cfg(windows)]
+                file_id,
+            } => {
+                #[allow(unused_mut)]
+                let mut op = || {
+                    let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
+                    use std::io::Read;
+                    // zero length vector return early without move cursor
+                    let total_requested: usize = bufs.iter().map(|b| b.len()).sum();
+                    if total_requested == 0 {
+                        return Ok(0);
+                    }
+                    let mut total_read = 0usize;
+                    let mut io_error = None;
+                    for buf in bufs.iter_mut() {
+                        if buf.is_empty() {
+                            continue;
+                        }
+                        match guard.read(buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                total_read += n;
+                                if n < buf.len() {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                io_error = Some(WASI_EIO);
+                                break;
+                            }
+                        }
+                    }
+                    // preserve partial read count on trailing error
+                    if let Some(err) = io_error {
+                        if total_read > 0 {
+                            Ok(total_read)
+                        } else {
+                            Err(err)
+                        }
+                    } else {
+                        Ok(total_read)
+                    }
+                };
+                #[cfg(windows)]
+                {
+                    ctx.file_lock_table().with_shared_lock(*file_id, op)
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = ctx;
+                    op()
+                }
+            }
+            DescriptorKind::PreopenDir { .. } | DescriptorKind::Directory { .. } => {
+                Err(WASI_EBADF)
+            }
+        }
+    }
+
+    // execute sequential vectored write under exclusive file lock then descriptor mutex
+    // single writer serialize entire write operation and prevent buffer interleave
+    // stop on short write and update cursor
+    pub fn write_vectored_with_lock(
+        &self,
+        ctx: &RuntimeFsContext,
+        bufs: &[&[u8]],
+    ) -> Result<usize, WasiErrno> {
+        let current_rights = self.rights();
+        if !current_rights.base.permits_write() {
+            return Err(WASI_ENOTCAPABLE);
+        }
+        let is_append = self.fd_flags().contains(DescriptorFlags::APPEND);
+        match &self.kind {
+            DescriptorKind::RegularFile {
+                file,
+                #[cfg(windows)]
+                file_id,
+            } => {
+                let op = |is_app: bool| {
+                    let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
+                    use std::io::{Seek, SeekFrom, Write};
+                    // zero length write return early without move cursor or seek to eof
+                    let total_requested: usize = bufs.iter().map(|b| b.len()).sum();
+                    if total_requested == 0 {
+                        return Ok(0);
+                    }
+                    if is_app {
+                        guard.seek(SeekFrom::End(0)).map_err(|_| WASI_EIO)?;
+                    }
+                    let mut total_written = 0usize;
+                    let mut io_error = None;
+                    for buf in bufs {
+                        if buf.is_empty() {
+                            continue;
+                        }
+                        match guard.write(buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                total_written += n;
+                                if n < buf.len() {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                io_error = Some(WASI_EIO);
+                                break;
+                            }
+                        }
+                    }
+                    // preserve partial write count on trailing error
+                    if let Some(err) = io_error {
+                        if total_written > 0 {
+                            Ok(total_written)
+                        } else {
+                            Err(err)
+                        }
+                    } else {
+                        Ok(total_written)
+                    }
+                };
+                #[cfg(windows)]
+                {
+                    ctx.file_lock_table().with_exclusive_lock(*file_id, || op(is_append))
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = ctx;
+                    op(is_append)
+                }
+            }
+            DescriptorKind::PreopenDir { .. } | DescriptorKind::Directory { .. } => {
+                Err(WASI_EBADF)
+            }
+        }
+    }
+
+    // execute positional vectored read under shared file lock then descriptor mutex
+    // preserve logical descriptor cursor across success short read and error
+    pub fn pread_vectored_with_lock(
+        &self,
+        ctx: &RuntimeFsContext,
+        offset: u64,
+        bufs: &mut [&mut [u8]],
+    ) -> Result<usize, WasiErrno> {
+        let current_rights = self.rights();
+        if !current_rights.base.permits_pread() {
+            return Err(WASI_ENOTCAPABLE);
+        }
+        match &self.kind {
+            DescriptorKind::RegularFile {
+                file,
+                #[cfg(windows)]
+                file_id,
+            } => {
+                #[allow(unused_mut)]
+                let mut op = || {
+                    let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
+                    use std::io::Seek;
+                    let orig_pos = guard.stream_position().map_err(|_| WASI_EIO)?;
+                    let cursor_guard = CursorGuard::new(&mut guard, orig_pos);
+
+                    // zero length read return early without move cursor
+                    let total_requested: usize = bufs.iter().map(|b| b.len()).sum();
+                    if total_requested == 0 {
+                        return cursor_guard.restore().map(|_| 0);
+                    }
+
+                    let mut total_read = 0usize;
+                    let mut current_offset = offset;
+                    let mut io_error = None;
+                    for buf in bufs.iter_mut() {
+                        if buf.is_empty() {
+                            continue;
+                        }
+                        if current_offset.checked_add(buf.len() as u64).is_none() {
+                            io_error = Some(WASI_EOVERFLOW);
+                            break;
+                        }
+                        match platform_seek_read(cursor_guard.file, buf, current_offset) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                total_read += n;
+                                match current_offset.checked_add(n as u64) {
+                                    Some(o) => current_offset = o,
+                                    None => {
+                                        io_error = Some(WASI_EOVERFLOW);
+                                        break;
+                                    }
+                                }
+                                if n < buf.len() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                io_error = Some(e);
+                                break;
+                            }
+                        }
+                    }
+
+                    // always explicitly restore cursor on all exit path
+                    let restore_res = cursor_guard.restore();
+                    if let Some(err) = io_error {
+                        if total_read > 0 {
+                            restore_res?;
+                            Ok(total_read)
+                        } else {
+                            let _ = restore_res;
+                            Err(err)
+                        }
+                    } else {
+                        restore_res?;
+                        Ok(total_read)
+                    }
+                };
+                #[cfg(windows)]
+                {
+                    ctx.file_lock_table().with_shared_lock(*file_id, op)
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = ctx;
+                    op()
+                }
+            }
+            DescriptorKind::PreopenDir { .. } | DescriptorKind::Directory { .. } => {
+                Err(WASI_EBADF)
+            }
+        }
+    }
+
+    // execute positional vectored write under exclusive file lock then descriptor mutex
+    // when append flag set follow wasmtime linux semantic ignore offset and write at eof
+    // single writer serialize entire write operation and prevent buffer interleave
+    // preserve logical descriptor cursor across both append and non append write
+    pub fn pwrite_vectored_with_lock(
+        &self,
+        ctx: &RuntimeFsContext,
+        offset: u64,
+        bufs: &[&[u8]],
+    ) -> Result<usize, WasiErrno> {
+        let current_rights = self.rights();
+        if !current_rights.base.permits_pwrite() {
+            return Err(WASI_ENOTCAPABLE);
+        }
+        let is_append = self.fd_flags().contains(DescriptorFlags::APPEND);
+        match &self.kind {
+            DescriptorKind::RegularFile {
+                file,
+                #[cfg(windows)]
+                file_id,
+            } => {
+                let op = |is_app: bool| {
+                    let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
+                    use std::io::{Seek, SeekFrom, Write};
+                    let orig_pos = guard.stream_position().map_err(|_| WASI_EIO)?;
+                    let cursor_guard = CursorGuard::new(&mut guard, orig_pos);
+
+                    // zero length write return early without move cursor or seek to eof
+                    let total_requested: usize = bufs.iter().map(|b| b.len()).sum();
+                    if total_requested == 0 {
+                        return cursor_guard.restore().map(|_| 0);
+                    }
+
+                    let mut total_written = 0usize;
+                    let mut io_error = None;
+                    if is_app {
+                        // wasmtime compatible linux append semantic: write at eof and preserve cursor
+                        if let Err(e) = cursor_guard.file.seek(SeekFrom::End(0)).map_err(|_| WASI_EIO) {
+                            let _ = cursor_guard.restore();
+                            return Err(e);
+                        }
+                        for buf in bufs {
+                            if buf.is_empty() {
+                                continue;
+                            }
+                            match cursor_guard.file.write(buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    total_written += n;
+                                    if n < buf.len() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    io_error = Some(WASI_EIO);
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        let mut current_offset = offset;
+                        for buf in bufs {
+                            if buf.is_empty() {
+                                continue;
+                            }
+                            if current_offset.checked_add(buf.len() as u64).is_none() {
+                                io_error = Some(WASI_EOVERFLOW);
+                                break;
+                            }
+                            match platform_seek_write(cursor_guard.file, buf, current_offset) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    total_written += n;
+                                    match current_offset.checked_add(n as u64) {
+                                        Some(o) => current_offset = o,
+                                        None => {
+                                            io_error = Some(WASI_EOVERFLOW);
+                                            break;
+                                        }
+                                    }
+                                    if n < buf.len() {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    io_error = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // always explicitly restore cursor on all exit path
+                    let restore_res = cursor_guard.restore();
+                    if let Some(err) = io_error {
+                        if total_written > 0 {
+                            restore_res?;
+                            Ok(total_written)
+                        } else {
+                            let _ = restore_res;
+                            Err(err)
+                        }
+                    } else {
+                        restore_res?;
+                        Ok(total_written)
+                    }
+                };
+                #[cfg(windows)]
+                {
+                    ctx.file_lock_table().with_exclusive_lock(*file_id, || op(is_append))
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = ctx;
+                    op(is_append)
                 }
             }
             DescriptorKind::PreopenDir { .. } | DescriptorKind::Directory { .. } => {
@@ -816,11 +1310,157 @@ impl DescriptorState {
             }
         }
     }
+
+    // query filestat metadata under shared file lock then descriptor mutex
+    pub fn filestat_get_with_lock(&self, ctx: &RuntimeFsContext) -> Result<WasiFilestat, WasiErrno> {
+        let current_rights = self.rights();
+        if !current_rights.base.permits_filestat_get() {
+            return Err(WASI_ENOTCAPABLE);
+        }
+        match &self.kind {
+            DescriptorKind::RegularFile {
+                file,
+                #[cfg(windows)]
+                file_id,
+            } => {
+                #[allow(unused_mut)]
+                let mut op = || {
+                    let guard = file.lock().unwrap_or_else(|e| e.into_inner());
+                    let meta = guard.metadata().map_err(|_| WASI_EIO)?;
+                    Ok(WasiFilestat::from_file_and_metadata(&guard, &meta, WASI_FILETYPE_REGULAR_FILE))
+                };
+                #[cfg(windows)]
+                {
+                    ctx.file_lock_table().with_shared_lock(*file_id, op)
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = ctx;
+                    op()
+                }
+            }
+            DescriptorKind::PreopenDir { dir_file, .. }
+            | DescriptorKind::Directory { dir_file } => {
+                let meta = dir_file.metadata().map_err(|_| WASI_EIO)?;
+                Ok(WasiFilestat::from_file_and_metadata(dir_file, &meta, WASI_FILETYPE_DIRECTORY))
+            }
+        }
+    }
 }
 
 // wasi preview 1 filetype constant
 pub const WASI_FILETYPE_DIRECTORY: u8 = 3;
 pub const WASI_FILETYPE_REGULAR_FILE: u8 = 4;
+
+// convert system time to unix epoch nanosecond
+fn system_time_to_nanos(st: std::io::Result<std::time::SystemTime>) -> u64 {
+    match st {
+        Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_nanos().min(u64::MAX as u128) as u64,
+            Err(_) => 0,
+        },
+        Err(_) => 0,
+    }
+}
+
+// wasi preview 1 filestat snapshot structure
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WasiFilestat {
+    pub dev: u64,
+    pub ino: u64,
+    pub filetype: u8,
+    pub nlink: u64,
+    pub size: u64,
+    pub atim: u64,
+    pub mtim: u64,
+    pub ctim: u64,
+}
+
+impl WasiFilestat {
+    // serialize into exact 64 byte wasi preview 1 filestat binary layout
+    pub const fn to_wasi_bytes(self) -> [u8; 64] {
+        let mut buf = [0u8; 64];
+        let dev_le = self.dev.to_le_bytes();
+        buf[0] = dev_le[0]; buf[1] = dev_le[1]; buf[2] = dev_le[2]; buf[3] = dev_le[3];
+        buf[4] = dev_le[4]; buf[5] = dev_le[5]; buf[6] = dev_le[6]; buf[7] = dev_le[7];
+        let ino_le = self.ino.to_le_bytes();
+        buf[8] = ino_le[0]; buf[9] = ino_le[1]; buf[10] = ino_le[2]; buf[11] = ino_le[3];
+        buf[12] = ino_le[4]; buf[13] = ino_le[5]; buf[14] = ino_le[6]; buf[15] = ino_le[7];
+        buf[16] = self.filetype;
+        // byte 17..24 pad and stay zero
+        let nlink_le = self.nlink.to_le_bytes();
+        buf[24] = nlink_le[0]; buf[25] = nlink_le[1]; buf[26] = nlink_le[2]; buf[27] = nlink_le[3];
+        buf[28] = nlink_le[4]; buf[29] = nlink_le[5]; buf[30] = nlink_le[6]; buf[31] = nlink_le[7];
+        let size_le = self.size.to_le_bytes();
+        buf[32] = size_le[0]; buf[33] = size_le[1]; buf[34] = size_le[2]; buf[35] = size_le[3];
+        buf[36] = size_le[4]; buf[37] = size_le[5]; buf[38] = size_le[6]; buf[39] = size_le[7];
+        let atim_le = self.atim.to_le_bytes();
+        buf[40] = atim_le[0]; buf[41] = atim_le[1]; buf[42] = atim_le[2]; buf[43] = atim_le[3];
+        buf[44] = atim_le[4]; buf[45] = atim_le[5]; buf[46] = atim_le[6]; buf[47] = atim_le[7];
+        let mtim_le = self.mtim.to_le_bytes();
+        buf[48] = mtim_le[0]; buf[49] = mtim_le[1]; buf[50] = mtim_le[2]; buf[51] = mtim_le[3];
+        buf[52] = mtim_le[4]; buf[53] = mtim_le[5]; buf[54] = mtim_le[6]; buf[55] = mtim_le[7];
+        let ctim_le = self.ctim.to_le_bytes();
+        buf[56] = ctim_le[0]; buf[57] = ctim_le[1]; buf[58] = ctim_le[2]; buf[59] = ctim_le[3];
+        buf[60] = ctim_le[4]; buf[61] = ctim_le[5]; buf[62] = ctim_le[6]; buf[63] = ctim_le[7];
+        buf
+    }
+
+    pub fn from_file_and_metadata(file: &std::fs::File, meta: &std::fs::Metadata, filetype: u8) -> Self {
+        #[cfg(windows)]
+        let (dev, ino) = match windows::query_file_identity(file) {
+            Ok(id) => (
+                id.volume_serial_number as u64,
+                ((id.file_index_high as u64) << 32) | (id.file_index_low as u64),
+            ),
+            Err(_) => (0, 0),
+        };
+        #[cfg(not(windows))]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            let _ = file;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(windows)]
+        let nlink = 1u64;
+        #[cfg(not(windows))]
+        let nlink = {
+            use std::os::unix::fs::MetadataExt;
+            meta.nlink()
+        };
+
+        let size = meta.len();
+        #[cfg(windows)]
+        let (atim, mtim, ctim) = match windows::query_file_timestamps(file) {
+            Ok(ts) => ts,
+            Err(_) => (
+                system_time_to_nanos(meta.accessed()),
+                system_time_to_nanos(meta.modified()),
+                system_time_to_nanos(meta.modified()),
+            ),
+        };
+        #[cfg(not(windows))]
+        let atim = system_time_to_nanos(meta.accessed());
+        #[cfg(not(windows))]
+        let mtim = system_time_to_nanos(meta.modified());
+        #[cfg(not(windows))]
+        let ctim = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.ctime() as u64).saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec() as u64)
+        };
+
+        Self {
+            dev,
+            ino,
+            filetype,
+            nlink,
+            size,
+            atim,
+            mtim,
+            ctim,
+        }
+    }
+}
 
 // wasi preview 1 fdstat snapshot structure
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1244,6 +1884,7 @@ mod tests {
         assert_eq!(WASI_ENOSYS, 52);
         assert_eq!(WASI_ENOTDIR, 54);
         assert_eq!(WASI_ENOTSUP, 58);
+        assert_eq!(WASI_EOVERFLOW, 61);
         assert_eq!(WASI_EPERM, 63);
         assert_eq!(WASI_EROFS, 69);
         assert_eq!(WASI_EXDEV, 75);
@@ -1836,10 +2477,16 @@ mod tests {
 
         // validate fd_flags update and unknown flag rejection
         assert_eq!(file_desc.set_fd_flags(1 << 9), Err(WASI_EINVAL));
-        // append not honored by active write path until b3.2 so reject with enotsup
-        assert_eq!(file_desc.set_fd_flags(DescriptorFlags::APPEND), Err(WASI_ENOTSUP));
+        // append permit at runtime in b3.2.2 once syscall is wired
+        assert_eq!(file_desc.set_fd_flags(DescriptorFlags::APPEND), Ok(()));
+        assert_eq!(file_desc.fd_flags(), DescriptorFlags(DescriptorFlags::APPEND));
+        assert_eq!(file_desc.set_fd_flags(DescriptorFlags::SYNC), Err(WASI_ENOTSUP));
         file_desc.set_fd_flags(DescriptorFlags::EMPTY.0).unwrap();
         assert_eq!(file_desc.fd_flags(), DescriptorFlags::EMPTY);
+        // primitive setter permit append for internal engine test
+        file_desc.set_fd_flags_for_test(DescriptorFlags(DescriptorFlags::APPEND));
+        assert_eq!(file_desc.fd_flags(), DescriptorFlags(DescriptorFlags::APPEND));
+        file_desc.set_fd_flags_for_test(DescriptorFlags::EMPTY);
 
         // attenuate regular file descriptor to drop write and fdstat_set_flags right
         file_desc
@@ -2446,8 +3093,11 @@ mod tests {
     #[test]
     fn test_b3_1_fdflags_runtime_supported_policy() {
         assert_eq!(DescriptorFlags::from_raw_runtime_supported(0), Ok(DescriptorFlags::EMPTY));
+        assert_eq!(
+            DescriptorFlags::from_raw_runtime_supported(DescriptorFlags::APPEND),
+            Ok(DescriptorFlags(DescriptorFlags::APPEND))
+        );
         for flag in [
-            DescriptorFlags::APPEND,
             DescriptorFlags::DSYNC,
             DescriptorFlags::NONBLOCK,
             DescriptorFlags::RSYNC,
@@ -2457,6 +3107,12 @@ mod tests {
         }
         assert_eq!(DescriptorFlags::from_raw_runtime_supported(1 << 5), Err(WASI_EINVAL));
         assert_eq!(DescriptorFlags::from_raw_runtime_supported(u16::MAX), Err(WASI_EINVAL));
+
+        // primitive support append
+        assert_eq!(
+            DescriptorFlags::from_raw_primitive_supported(DescriptorFlags::APPEND),
+            Ok(DescriptorFlags(DescriptorFlags::APPEND))
+        );
     }
 
     #[test]
@@ -2651,5 +3307,525 @@ mod tests {
             Ok(8)
         );
         assert_eq!(fail_second_buf.lock().unwrap().as_slice(), b"ok-first");
+    }
+
+    #[test]
+    fn test_b3_2_1_pread_cursor_preservation_and_short_read() {
+        use std::io::Write;
+
+        let temp_dir = std::env::temp_dir().join(format!("plug_b321_pread_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let test_file = temp_dir.join("pread_test.bin");
+        {
+            let mut f = std::fs::File::create(&test_file).unwrap();
+            let mut payload = vec![0u8; 512];
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b = (i % 251) as u8;
+            }
+            f.write_all(&payload).unwrap();
+        }
+
+        let ctx = RuntimeFsContext::shared();
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&test_file)
+            .unwrap();
+
+        let desc = DescriptorState::new_regular_file(
+            f,
+            DescriptorRights {
+                base: WasiRights(WasiRights::FD_READ | WasiRights::FD_SEEK | WasiRights::FD_TELL),
+                inheriting: WasiRights::EMPTY,
+            },
+            DescriptorFlags::EMPTY,
+        )
+        .unwrap();
+
+        // set initial stream cursor to 128
+        assert_eq!(desc.fd_seek(128, 0), Ok(128));
+        assert_eq!(desc.fd_tell(), Ok(128));
+
+        // positional read at offset 200 with 64 byte
+        let mut buf1 = [0u8; 32];
+        let mut buf2 = [0u8; 32];
+        let mut bufs: [&mut [u8]; 2] = [&mut buf1, &mut buf2];
+        let n = desc.pread_vectored_with_lock(&ctx, 200, &mut bufs).unwrap();
+        assert_eq!(n, 64);
+        assert_eq!(buf1[0], (200 % 251) as u8);
+        assert_eq!(buf2[0], (232 % 251) as u8);
+
+        // verify cursor remain 128 after positional read
+        assert_eq!(desc.fd_tell(), Ok(128));
+
+        // positional read at offset 500 with 64 byte reach eof at 512
+        let mut short_buf1 = [0u8; 32];
+        let mut short_buf2 = [0u8; 32];
+        let mut short_bufs: [&mut [u8]; 2] = [&mut short_buf1, &mut short_buf2];
+        let n_short = desc.pread_vectored_with_lock(&ctx, 500, &mut short_bufs).unwrap();
+        // verify short read count 12 byte and cursor remain 128
+        assert_eq!(n_short, 12);
+        assert_eq!(desc.fd_tell(), Ok(128));
+
+        // positional read beyond eof return 0 byte and cursor remain 128
+        let mut eof_buf = [0u8; 32];
+        let mut eof_bufs: [&mut [u8]; 1] = [&mut eof_buf];
+        let n_eof = desc.pread_vectored_with_lock(&ctx, 600, &mut eof_bufs).unwrap();
+        assert_eq!(n_eof, 0);
+        assert_eq!(desc.fd_tell(), Ok(128));
+
+        drop(desc);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_b3_2_1_pwrite_cursor_preservation_without_append() {
+        use std::io::Write;
+
+        let temp_dir = std::env::temp_dir().join(format!("plug_b321_pwrite_noapp_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let test_file = temp_dir.join("pwrite_noapp.bin");
+        {
+            let mut f = std::fs::File::create(&test_file).unwrap();
+            f.write_all(&[0x11u8; 512]).unwrap();
+        }
+
+        let ctx = RuntimeFsContext::shared();
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&test_file)
+            .unwrap();
+
+        let desc = DescriptorState::new_regular_file(
+            f,
+            DescriptorRights {
+                base: WasiRights(
+                    WasiRights::FD_READ
+                        | WasiRights::FD_WRITE
+                        | WasiRights::FD_SEEK
+                        | WasiRights::FD_TELL,
+                ),
+                inheriting: WasiRights::EMPTY,
+            },
+            DescriptorFlags::EMPTY,
+        )
+        .unwrap();
+
+        // set initial stream cursor to 64
+        assert_eq!(desc.fd_seek(64, 0), Ok(64));
+        assert_eq!(desc.fd_tell(), Ok(64));
+
+        // positional write 32 byte at offset 300
+        let pwrite_payload = [0x77u8; 32];
+        let bufs: [&[u8]; 1] = [&pwrite_payload];
+        let n = desc.pwrite_vectored_with_lock(&ctx, 300, &bufs).unwrap();
+        assert_eq!(n, 32);
+
+        // verify cursor remain 64 after positional write
+        assert_eq!(desc.fd_tell(), Ok(64));
+
+        // read back at offset 300 to verify payload write
+        let mut verify_buf = [0u8; 32];
+        let mut vbufs: [&mut [u8]; 1] = [&mut verify_buf];
+        let rn = desc.pread_vectored_with_lock(&ctx, 300, &mut vbufs).unwrap();
+        assert_eq!(rn, 32);
+        assert_eq!(&verify_buf, &[0x77u8; 32]);
+        assert_eq!(desc.fd_tell(), Ok(64));
+
+        drop(desc);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_b3_2_1_pwrite_with_append_policy_writes_at_eof_and_preserves_cursor() {
+        use std::io::Write;
+
+        let temp_dir = std::env::temp_dir().join(format!("plug_b321_pwrite_app_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let test_file = temp_dir.join("pwrite_app.bin");
+        {
+            let mut f = std::fs::File::create(&test_file).unwrap();
+            f.write_all(&[0x22u8; 200]).unwrap();
+        }
+
+        let ctx = RuntimeFsContext::shared();
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&test_file)
+            .unwrap();
+
+        let desc = DescriptorState::new_regular_file(
+            f,
+            DescriptorRights {
+                base: WasiRights(
+                    WasiRights::FD_READ
+                        | WasiRights::FD_WRITE
+                        | WasiRights::FD_SEEK
+                        | WasiRights::FD_TELL
+                        | WasiRights::FD_FDSTAT_SET_FLAGS,
+                ),
+                inheriting: WasiRights::EMPTY,
+            },
+            DescriptorFlags::EMPTY,
+        )
+        .unwrap();
+
+        // set initial stream cursor to 40
+        assert_eq!(desc.fd_seek(40, 0), Ok(40));
+        assert_eq!(desc.fd_tell(), Ok(40));
+
+        // toggle append flag via primitive test setter
+        desc.set_fd_flags_for_test(DescriptorFlags(DescriptorFlags::APPEND));
+        assert!(desc.fd_flags().contains(DescriptorFlags::APPEND));
+
+        // pwrite with append ignore supplied offset 10 and write 50 byte at eof 200
+        let append_data = [0x88u8; 50];
+        let bufs: [&[u8]; 1] = [&append_data];
+        let n = desc.pwrite_vectored_with_lock(&ctx, 10, &bufs).unwrap();
+        assert_eq!(n, 50);
+
+        // verify cursor remain 40 per wasmtime linux append semantic
+        assert_eq!(desc.fd_tell(), Ok(40));
+
+        // verify file size increase to 250
+        let mut read_at_eof = [0u8; 50];
+        let mut rbufs: [&mut [u8]; 1] = [&mut read_at_eof];
+        let rn = desc.pread_vectored_with_lock(&ctx, 200, &mut rbufs).unwrap();
+        assert_eq!(rn, 50);
+        assert_eq!(&read_at_eof, &[0x88u8; 50]);
+        assert_eq!(desc.fd_tell(), Ok(40));
+
+        drop(desc);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_b3_2_1_write_with_append_policy_updates_cursor_to_eof() {
+        use std::io::Write;
+
+        let temp_dir = std::env::temp_dir().join(format!("plug_b321_write_app_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let test_file = temp_dir.join("write_app.bin");
+        {
+            let mut f = std::fs::File::create(&test_file).unwrap();
+            f.write_all(&[0x33u8; 200]).unwrap();
+        }
+
+        let ctx = RuntimeFsContext::shared();
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&test_file)
+            .unwrap();
+
+        let desc = DescriptorState::new_regular_file(
+            f,
+            DescriptorRights {
+                base: WasiRights(
+                    WasiRights::FD_READ
+                        | WasiRights::FD_WRITE
+                        | WasiRights::FD_SEEK
+                        | WasiRights::FD_TELL
+                        | WasiRights::FD_FDSTAT_SET_FLAGS,
+                ),
+                inheriting: WasiRights::EMPTY,
+            },
+            DescriptorFlags::EMPTY,
+        )
+        .unwrap();
+
+        assert_eq!(desc.fd_seek(40, 0), Ok(40));
+        assert_eq!(desc.fd_tell(), Ok(40));
+
+        // toggle append flag via primitive test setter
+        desc.set_fd_flags_for_test(DescriptorFlags(DescriptorFlags::APPEND));
+
+        // write with append write at eof and advance cursor to new eof 250
+        let append_data = [0x99u8; 50];
+        let bufs: [&[u8]; 1] = [&append_data];
+        let n = desc.write_vectored_with_lock(&ctx, &bufs).unwrap();
+        assert_eq!(n, 50);
+
+        // verify cursor update to new eof 250
+        assert_eq!(desc.fd_tell(), Ok(250));
+
+        drop(desc);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_b3_2_1_cursor_guard_restore_failure_propagates_eio() {
+        let temp_dir = std::env::temp_dir().join(format!("plug_b321_guard_err_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let test_file = temp_dir.join("guard_err.bin");
+        let mut f = std::fs::File::create(&test_file).unwrap();
+
+        // normal restore succeed
+        let guard_ok = CursorGuard::new(&mut f, 0);
+        assert_eq!(guard_ok.restore(), Ok(()));
+
+        // fault injection restore return wasi_eio and propagate error
+        let guard_err = CursorGuard::new(&mut f, 0);
+        assert_eq!(guard_err.restore_with_fault_injection(true), Err(WASI_EIO));
+
+        drop(f);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_b3_2_1_concurrent_append_two_descriptors_same_file() {
+        use std::io::Write;
+        use std::sync::Arc;
+
+        let temp_dir = std::env::temp_dir().join(format!("plug_b321_conc_app_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let test_file = temp_dir.join("conc_append.bin");
+        {
+            let mut f = std::fs::File::create(&test_file).unwrap();
+            f.write_all(b"head:").unwrap();
+        }
+
+        let ctx = RuntimeFsContext::shared();
+        let f1 = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&test_file)
+            .unwrap();
+        let f2 = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&test_file)
+            .unwrap();
+
+        let rights = DescriptorRights {
+            base: WasiRights(
+                WasiRights::FD_READ
+                    | WasiRights::FD_WRITE
+                    | WasiRights::FD_SEEK
+                    | WasiRights::FD_TELL
+                    | WasiRights::FD_FDSTAT_SET_FLAGS,
+            ),
+            inheriting: WasiRights::EMPTY,
+        };
+
+        let desc1 = Arc::new(DescriptorState::new_regular_file(f1, rights, DescriptorFlags(DescriptorFlags::APPEND)).unwrap());
+        let desc2 = Arc::new(DescriptorState::new_regular_file(f2, rights, DescriptorFlags(DescriptorFlags::APPEND)).unwrap());
+
+        let ctx1 = Arc::clone(&ctx);
+        let ctx2 = Arc::clone(&ctx);
+        let d1 = Arc::clone(&desc1);
+        let d2 = Arc::clone(&desc2);
+
+        let h1 = std::thread::spawn(move || {
+            let chunk = [0xAAu8; 16];
+            let bufs: [&[u8]; 1] = [&chunk];
+            for _ in 0..20 {
+                let n = d1.write_vectored_with_lock(&ctx1, &bufs).unwrap();
+                assert_eq!(n, 16);
+            }
+        });
+
+        let h2 = std::thread::spawn(move || {
+            let chunk = [0xBBu8; 16];
+            let bufs: [&[u8]; 1] = [&chunk];
+            for _ in 0..20 {
+                let n = d2.write_vectored_with_lock(&ctx2, &bufs).unwrap();
+                assert_eq!(n, 16);
+            }
+        });
+
+        h1.join().unwrap();
+        h2.join().unwrap();
+
+        // total byte count must be 5 (head:) + 20*16 + 20*16 = 645
+        let file_meta = std::fs::metadata(&test_file).unwrap();
+        assert_eq!(file_meta.len(), 5 + 320 + 320);
+
+        drop((desc1, desc2));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_b3_2_1_truncate_exclusive_synchronization() {
+        use std::io::Write;
+
+        let temp_dir = std::env::temp_dir().join(format!("plug_b321_trunc_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let test_file = temp_dir.join("trunc.bin");
+        {
+            let mut f = std::fs::File::create(&test_file).unwrap();
+            f.write_all(&[0x44u8; 1024]).unwrap();
+        }
+
+        let ctx = RuntimeFsContext::shared();
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&test_file)
+            .unwrap();
+
+        let desc = DescriptorState::new_regular_file(
+            f,
+            DescriptorRights {
+                base: WasiRights(
+                    WasiRights::FD_READ
+                        | WasiRights::FD_WRITE
+                        | WasiRights::FD_SEEK
+                        | WasiRights::FD_TELL
+                        | WasiRights::FD_FILESTAT_SET_SIZE,
+                ),
+                inheriting: WasiRights::EMPTY,
+            },
+            DescriptorFlags::EMPTY,
+        )
+        .unwrap();
+
+        assert_eq!(desc.fd_seek(100, 0), Ok(100));
+        assert_eq!(desc.fd_tell(), Ok(100));
+
+        // resize file to 256 byte under exclusive lock
+        assert_eq!(desc.set_size_with_lock(&ctx, 256), Ok(()));
+
+        // verify cursor remain 100 after truncate
+        assert_eq!(desc.fd_tell(), Ok(100));
+
+        let file_meta = std::fs::metadata(&test_file).unwrap();
+        assert_eq!(file_meta.len(), 256);
+
+        drop(desc);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_b3_2_1_zero_length_vector_preserves_cursor_and_does_not_seek_eof() {
+        use std::io::Write;
+
+        let temp_dir = std::env::temp_dir().join(format!("plug_b321_zero_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let test_file = temp_dir.join("zero.bin");
+        {
+            let mut f = std::fs::File::create(&test_file).unwrap();
+            f.write_all(&[0x55u8; 300]).unwrap();
+        }
+
+        let ctx = RuntimeFsContext::shared();
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&test_file)
+            .unwrap();
+
+        let desc = DescriptorState::new_regular_file(
+            f,
+            DescriptorRights {
+                base: WasiRights(
+                    WasiRights::FD_READ
+                        | WasiRights::FD_WRITE
+                        | WasiRights::FD_SEEK
+                        | WasiRights::FD_TELL
+                        | WasiRights::FD_FDSTAT_SET_FLAGS,
+                ),
+                inheriting: WasiRights::EMPTY,
+            },
+            DescriptorFlags::EMPTY,
+        )
+        .unwrap();
+
+        // verify zero length vector preserve cursor and avoid eof seek
+        assert_eq!(desc.fd_seek(50, 0), Ok(50));
+        assert_eq!(desc.fd_tell(), Ok(50));
+
+        // empty bufs slice and empty buffer slice return 0 without cursor movement
+        let mut empty_read_bufs: [&mut [u8]; 0] = [];
+        assert_eq!(desc.read_vectored_with_lock(&ctx, &mut empty_read_bufs), Ok(0));
+        assert_eq!(desc.fd_tell(), Ok(50));
+
+        let mut zero_buf = [0u8; 0];
+        let mut zero_read_bufs: [&mut [u8]; 1] = [&mut zero_buf];
+        assert_eq!(desc.read_vectored_with_lock(&ctx, &mut zero_read_bufs), Ok(0));
+        assert_eq!(desc.fd_tell(), Ok(50));
+
+        // write with append must not seek to eof on empty write
+        desc.set_fd_flags_for_test(DescriptorFlags(DescriptorFlags::APPEND));
+        let empty_write_bufs: [&[u8]; 0] = [];
+        assert_eq!(desc.write_vectored_with_lock(&ctx, &empty_write_bufs), Ok(0));
+        // cursor remain 50 instead of move to 300
+        assert_eq!(desc.fd_tell(), Ok(50));
+
+        let zero_slice: &[u8] = &[];
+        let zero_write_bufs: [&[u8]; 1] = [zero_slice];
+        assert_eq!(desc.write_vectored_with_lock(&ctx, &zero_write_bufs), Ok(0));
+        assert_eq!(desc.fd_tell(), Ok(50));
+
+        // positional read and write with zero length must preserve cursor
+        let mut pos_zero_read: [&mut [u8]; 1] = [&mut zero_buf];
+        assert_eq!(desc.pread_vectored_with_lock(&ctx, 100, &mut pos_zero_read), Ok(0));
+        assert_eq!(desc.fd_tell(), Ok(50));
+
+        let pos_zero_write: [&[u8]; 1] = [zero_slice];
+        assert_eq!(desc.pwrite_vectored_with_lock(&ctx, 100, &pos_zero_write), Ok(0));
+        assert_eq!(desc.fd_tell(), Ok(50));
+
+        drop(desc);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_b3_2_1_positional_offset_overflow_rejected() {
+        use std::io::Write;
+
+        let temp_dir = std::env::temp_dir().join(format!("plug_b321_oflw_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let test_file = temp_dir.join("oflw.bin");
+        {
+            let mut f = std::fs::File::create(&test_file).unwrap();
+            f.write_all(&[0x66u8; 128]).unwrap();
+        }
+
+        let ctx = RuntimeFsContext::shared();
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&test_file)
+            .unwrap();
+
+        let desc = DescriptorState::new_regular_file(
+            f,
+            DescriptorRights {
+                base: WasiRights(
+                    WasiRights::FD_READ
+                        | WasiRights::FD_WRITE
+                        | WasiRights::FD_SEEK
+                        | WasiRights::FD_TELL,
+                ),
+                inheriting: WasiRights::EMPTY,
+            },
+            DescriptorFlags::EMPTY,
+        )
+        .unwrap();
+
+        assert_eq!(desc.fd_seek(30, 0), Ok(30));
+        assert_eq!(desc.fd_tell(), Ok(30));
+
+        // verify positional offset overflow return eoverflow and preserve cursor
+        let mut overflow_buf = [0u8; 32];
+        let mut rbufs: [&mut [u8]; 1] = [&mut overflow_buf];
+        assert_eq!(
+            desc.pread_vectored_with_lock(&ctx, u64::MAX - 10, &mut rbufs),
+            Err(WASI_EOVERFLOW)
+        );
+        assert_eq!(desc.fd_tell(), Ok(30));
+
+        let wbufs: [&[u8]; 1] = [&[0xAAu8; 32]];
+        assert_eq!(
+            desc.pwrite_vectored_with_lock(&ctx, u64::MAX - 10, &wbufs),
+            Err(WASI_EOVERFLOW)
+        );
+        assert_eq!(desc.fd_tell(), Ok(30));
+
+        drop(desc);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

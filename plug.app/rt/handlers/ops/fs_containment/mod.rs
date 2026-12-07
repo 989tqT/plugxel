@@ -1363,6 +1363,22 @@ fn system_time_to_nanos(st: std::io::Result<std::time::SystemTime>) -> u64 {
     }
 }
 
+// resolve windows timestamp tuple falling back to accessed and modified without creationtime
+#[cfg(windows)]
+fn resolve_windows_timestamps_or_fallback(
+    query_res: Result<(u64, u64, u64), WasiErrno>,
+    meta: &std::fs::Metadata,
+) -> (u64, u64, u64) {
+    match query_res {
+        Ok(ts) => ts,
+        Err(_) => {
+            let atim = system_time_to_nanos(meta.accessed());
+            let mtim = system_time_to_nanos(meta.modified());
+            (atim, mtim, mtim)
+        }
+    }
+}
+
 // wasi preview 1 filestat snapshot structure
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WasiFilestat {
@@ -1431,14 +1447,8 @@ impl WasiFilestat {
 
         let size = meta.len();
         #[cfg(windows)]
-        let (atim, mtim, ctim) = match windows::query_file_timestamps(file) {
-            Ok(ts) => ts,
-            Err(_) => (
-                system_time_to_nanos(meta.accessed()),
-                system_time_to_nanos(meta.modified()),
-                system_time_to_nanos(meta.modified()),
-            ),
-        };
+        let (atim, mtim, ctim) =
+            resolve_windows_timestamps_or_fallback(windows::query_file_timestamps(file), meta);
         #[cfg(not(windows))]
         let atim = system_time_to_nanos(meta.accessed());
         #[cfg(not(windows))]
@@ -3826,6 +3836,43 @@ mod tests {
         assert_eq!(desc.fd_tell(), Ok(30));
 
         drop(desc);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_b3_2_windows_filestat_fallback_uses_modified_not_creationtime() {
+        let temp_dir = std::env::temp_dir().join(format!("plug_b32_ctim_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let file_path = temp_dir.join("ctim_fallback.bin");
+        std::fs::write(&file_path, b"hello").unwrap();
+
+        // advance modified timestamp while keep creation timestamp untouched
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(&file_path).unwrap();
+        {
+            use std::io::Write;
+            (&f).write_all(b"world").unwrap();
+        }
+        let meta = f.metadata().unwrap();
+        let mtim_expected = system_time_to_nanos(meta.modified());
+        let btime_expected = system_time_to_nanos(meta.created());
+        assert!(mtim_expected > btime_expected);
+
+        // when kernel query fail ctim fall back to modified rather than creationtime
+        let (atim, mtim, ctim) = resolve_windows_timestamps_or_fallback(Err(WASI_EIO), &meta);
+        assert_eq!(atim, system_time_to_nanos(meta.accessed()));
+        assert_eq!(mtim, mtim_expected);
+        assert_eq!(ctim, mtim_expected);
+        assert_ne!(ctim, btime_expected);
+
+        // when kernel query succeed filestat match changetime and not stale creationtime
+        let stat = WasiFilestat::from_file_and_metadata(&f, &meta, WASI_FILETYPE_REGULAR_FILE);
+        assert!(stat.ctim >= stat.mtim);
+        assert_ne!(stat.ctim, btime_expected);
+
+        drop(f);
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

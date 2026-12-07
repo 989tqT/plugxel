@@ -568,6 +568,33 @@ impl GuestMemoryError {
     }
 }
 
+// validate guest output pointer alignment 32 bit overflow and linear memory bound
+fn validate_guest_out_ptr(
+    view: &wasmer::MemoryView,
+    ptr: i32,
+    size: u32,
+    align: u32,
+) -> Result<u64, GuestMemoryError> {
+    let addr_u32 = ptr as u32;
+    if addr_u32 % align != 0 {
+        return Err(GuestMemoryError::Misaligned);
+    }
+    if addr_u32.checked_add(size).is_none() {
+        return Err(GuestMemoryError::Overflow);
+    }
+    let addr = addr_u32 as u64;
+    let mem_size = view.data_size() as u64;
+    if addr + (size as u64) > mem_size {
+        return Err(GuestMemoryError::OutOfBounds);
+    }
+    let mut probe = [0u8; 64];
+    let probe_len = (size as usize).min(probe.len());
+    if view.read(addr, &mut probe[..probe_len]).is_err() {
+        return Err(GuestMemoryError::OutOfBounds);
+    }
+    Ok(addr)
+}
+
 // snapshot and validate guest ciovec array into contiguous host buffer
 fn wasm_ciovec_snapshot(
     view: &wasmer::MemoryView,
@@ -575,37 +602,29 @@ fn wasm_ciovec_snapshot(
     iovs_len: i32,
     nwritten_ptr: i32,
 ) -> Result<Result<(Vec<Vec<u8>>, u64), crate::ops::fs_containment::WasiErrno>, GuestMemoryError> {
-    let nwritten_u64 = (nwritten_ptr as u32) as u64;
     let iovs_count = iovs_len as u32;
-
     if iovs_count > 1024 {
         return Ok(Err(crate::ops::fs_containment::WASI_EINVAL));
     }
 
-    if nwritten_u64 % 4 != 0 {
-        return Err(GuestMemoryError::Misaligned);
-    }
-    let mem_size = view.data_size() as u64;
-    if nwritten_u64.checked_add(4).map_or(true, |end| end > mem_size) {
-        return Err(GuestMemoryError::OutOfBounds);
-    }
-    let mut dummy = [0u8; 4];
-    if view.read(nwritten_u64, &mut dummy).is_err() {
-        return Err(GuestMemoryError::OutOfBounds);
-    }
-
+    let nwritten_u64 = validate_guest_out_ptr(view, nwritten_ptr, 4, 4)?;
     if iovs_count == 0 {
         return Ok(Ok((Vec::new(), nwritten_u64)));
     }
 
-    let iovs_base = (iovs_ptr as u32) as u64;
-    if iovs_base % 4 != 0 {
+    let iovs_base_u32 = iovs_ptr as u32;
+    if iovs_base_u32 % 4 != 0 {
         return Err(GuestMemoryError::Misaligned);
     }
-    let Some(iovs_byte_len) = (iovs_count as u64).checked_mul(8) else {
+    let Some(iovs_byte_len_u32) = iovs_count.checked_mul(8) else {
         return Err(GuestMemoryError::Overflow);
     };
-    if iovs_base.checked_add(iovs_byte_len).map_or(true, |end| end > mem_size) {
+    if iovs_base_u32.checked_add(iovs_byte_len_u32).is_none() {
+        return Err(GuestMemoryError::Overflow);
+    }
+    let mem_size = view.data_size() as u64;
+    let iovs_base = iovs_base_u32 as u64;
+    if iovs_base + (iovs_byte_len_u32 as u64) > mem_size {
         return Err(GuestMemoryError::OutOfBounds);
     }
 
@@ -616,16 +635,24 @@ fn wasm_ciovec_snapshot(
         if view.read(entry_offset, &mut iov_buf).is_err() {
             return Err(GuestMemoryError::OutOfBounds);
         }
-        let ptr = (u32::from_le_bytes([iov_buf[0], iov_buf[1], iov_buf[2], iov_buf[3]]) as u32) as u64;
-        let len = u32::from_le_bytes([iov_buf[4], iov_buf[5], iov_buf[6], iov_buf[7]]) as usize;
+        let ptr_u32 = u32::from_le_bytes([iov_buf[0], iov_buf[1], iov_buf[2], iov_buf[3]]);
+        let len_u32 = u32::from_le_bytes([iov_buf[4], iov_buf[5], iov_buf[6], iov_buf[7]]);
+        if len_u32 == 0 {
+            buffers.push(Vec::new());
+            continue;
+        }
+        // validate 32 bit overflow and guest bound before host heap allocation
+        if ptr_u32.checked_add(len_u32).is_none() {
+            return Err(GuestMemoryError::Overflow);
+        }
+        let ptr = ptr_u32 as u64;
+        let len = len_u32 as usize;
+        if ptr + (len as u64) > mem_size {
+            return Err(GuestMemoryError::OutOfBounds);
+        }
         let mut chunk = vec![0u8; len];
-        if len > 0 {
-            if ptr.checked_add(len as u64).map_or(true, |end| end > mem_size) {
-                return Err(GuestMemoryError::OutOfBounds);
-            }
-            if view.read(ptr, &mut chunk).is_err() {
-                return Err(GuestMemoryError::OutOfBounds);
-            }
+        if view.read(ptr, &mut chunk).is_err() {
+            return Err(GuestMemoryError::OutOfBounds);
         }
         buffers.push(chunk);
     }
@@ -639,37 +666,29 @@ fn wasm_iovec_prevalidate(
     iovs_len: i32,
     nread_ptr: i32,
 ) -> Result<Result<(Vec<(u64, usize)>, u64), crate::ops::fs_containment::WasiErrno>, GuestMemoryError> {
-    let nread_u64 = (nread_ptr as u32) as u64;
     let iovs_count = iovs_len as u32;
-
     if iovs_count > 1024 {
         return Ok(Err(crate::ops::fs_containment::WASI_EINVAL));
     }
 
-    if nread_u64 % 4 != 0 {
-        return Err(GuestMemoryError::Misaligned);
-    }
-    let mem_size = view.data_size() as u64;
-    if nread_u64.checked_add(4).map_or(true, |end| end > mem_size) {
-        return Err(GuestMemoryError::OutOfBounds);
-    }
-    let mut dummy = [0u8; 4];
-    if view.read(nread_u64, &mut dummy).is_err() {
-        return Err(GuestMemoryError::OutOfBounds);
-    }
-
+    let nread_u64 = validate_guest_out_ptr(view, nread_ptr, 4, 4)?;
     if iovs_count == 0 {
         return Ok(Ok((Vec::new(), nread_u64)));
     }
 
-    let iovs_base = (iovs_ptr as u32) as u64;
-    if iovs_base % 4 != 0 {
+    let iovs_base_u32 = iovs_ptr as u32;
+    if iovs_base_u32 % 4 != 0 {
         return Err(GuestMemoryError::Misaligned);
     }
-    let Some(iovs_byte_len) = (iovs_count as u64).checked_mul(8) else {
+    let Some(iovs_byte_len_u32) = iovs_count.checked_mul(8) else {
         return Err(GuestMemoryError::Overflow);
     };
-    if iovs_base.checked_add(iovs_byte_len).map_or(true, |end| end > mem_size) {
+    if iovs_base_u32.checked_add(iovs_byte_len_u32).is_none() {
+        return Err(GuestMemoryError::Overflow);
+    }
+    let mem_size = view.data_size() as u64;
+    let iovs_base = iovs_base_u32 as u64;
+    if iovs_base + (iovs_byte_len_u32 as u64) > mem_size {
         return Err(GuestMemoryError::OutOfBounds);
     }
 
@@ -680,14 +699,17 @@ fn wasm_iovec_prevalidate(
         if view.read(entry_offset, &mut iov_buf).is_err() {
             return Err(GuestMemoryError::OutOfBounds);
         }
-        let ptr = (u32::from_le_bytes([iov_buf[0], iov_buf[1], iov_buf[2], iov_buf[3]]) as u32) as u64;
-        let len = u32::from_le_bytes([iov_buf[4], iov_buf[5], iov_buf[6], iov_buf[7]]) as usize;
-        if len > 0 {
-            if ptr.checked_add(len as u64).map_or(true, |end| end > mem_size) {
+        let ptr_u32 = u32::from_le_bytes([iov_buf[0], iov_buf[1], iov_buf[2], iov_buf[3]]);
+        let len_u32 = u32::from_le_bytes([iov_buf[4], iov_buf[5], iov_buf[6], iov_buf[7]]);
+        if len_u32 > 0 {
+            if ptr_u32.checked_add(len_u32).is_none() {
+                return Err(GuestMemoryError::Overflow);
+            }
+            if (ptr_u32 as u64) + (len_u32 as u64) > mem_size {
                 return Err(GuestMemoryError::OutOfBounds);
             }
         }
-        iovs.push((ptr, len));
+        iovs.push((ptr_u32 as u64, len_u32 as usize));
     }
     Ok(Ok((iovs, nread_u64)))
 }
@@ -947,19 +969,7 @@ fn wasm_fd_filestat_get(
     fd: i32,
     buf_ptr: i32,
 ) -> Result<i32, GuestMemoryError> {
-    let buf_u64 = (buf_ptr as u32) as u64;
-    // filestat struct require 8 byte alignment for u64 field
-    if buf_u64 % 8 != 0 {
-        return Err(GuestMemoryError::Misaligned);
-    }
-    let mem_size = view.data_size() as u64;
-    if buf_u64.checked_add(64).map_or(true, |end| end > mem_size) {
-        return Err(GuestMemoryError::OutOfBounds);
-    }
-    let mut dummy = [0u8; 64];
-    if view.read(buf_u64, &mut dummy).is_err() {
-        return Err(GuestMemoryError::OutOfBounds);
-    }
+    let buf_u64 = validate_guest_out_ptr(view, buf_ptr, 64, 8)?;
     if let Some(stream) = crate::ops::fs_containment::StdioStream::from_fd(fd) {
         if let Err(errno) = env.stdio.require(stream, crate::ops::fs_containment::WasiRights::FD_FILESTAT_GET) {
             return Ok(errno);
@@ -976,6 +986,95 @@ fn wasm_fd_filestat_get(
     };
     let raw_bytes = filestat.to_wasi_bytes();
     if view.write(buf_u64, &raw_bytes).is_err() {
+        return Err(GuestMemoryError::OutOfBounds);
+    }
+    Ok(crate::ops::fs_containment::WASI_ESUCCESS)
+}
+
+// execute fd_seek moving sequential cursor and storing new offset
+fn wasm_fd_seek(
+    env: &Env,
+    view: &wasmer::MemoryView,
+    fd: i32,
+    offset: i64,
+    whence: i32,
+    newoffset_ptr: i32,
+) -> Result<i32, GuestMemoryError> {
+    let newoffset_u64 = validate_guest_out_ptr(view, newoffset_ptr, 8, 8)?;
+    let Ok(whence_u8) = u8::try_from(whence) else {
+        return Ok(crate::ops::fs_containment::WASI_EINVAL);
+    };
+    if let Some(stream) = crate::ops::fs_containment::StdioStream::from_fd(fd) {
+        if let Err(errno) = env.stdio.rights(stream) {
+            return Ok(errno);
+        }
+        return Ok(crate::ops::fs_containment::WASI_ENOTCAPABLE);
+    }
+    let desc = match env.fd_table.get(fd) {
+        Ok(d) => d,
+        Err(errno) => return Ok(errno),
+    };
+    match desc.fd_seek(offset, whence_u8) {
+        Ok(pos) => {
+            if view.write(newoffset_u64, &pos.to_le_bytes()).is_err() {
+                return Err(GuestMemoryError::OutOfBounds);
+            }
+            Ok(crate::ops::fs_containment::WASI_ESUCCESS)
+        }
+        Err(errno) => Ok(errno),
+    }
+}
+
+// execute fd_tell querying sequential cursor into 8 byte aligned output
+fn wasm_fd_tell(
+    env: &Env,
+    view: &wasmer::MemoryView,
+    fd: i32,
+    offset_ptr: i32,
+) -> Result<i32, GuestMemoryError> {
+    let offset_u64 = validate_guest_out_ptr(view, offset_ptr, 8, 8)?;
+    if let Some(stream) = crate::ops::fs_containment::StdioStream::from_fd(fd) {
+        if let Err(errno) = env.stdio.rights(stream) {
+            return Ok(errno);
+        }
+        return Ok(crate::ops::fs_containment::WASI_ENOTCAPABLE);
+    }
+    let desc = match env.fd_table.get(fd) {
+        Ok(d) => d,
+        Err(errno) => return Ok(errno),
+    };
+    match desc.fd_tell() {
+        Ok(pos) => {
+            if view.write(offset_u64, &pos.to_le_bytes()).is_err() {
+                return Err(GuestMemoryError::OutOfBounds);
+            }
+            Ok(crate::ops::fs_containment::WASI_ESUCCESS)
+        }
+        Err(errno) => Ok(errno),
+    }
+}
+
+// execute fd_fdstat_get writing 24 byte fdstat struct into 8 byte aligned output
+fn wasm_fd_fdstat_get(
+    env: &Env,
+    view: &wasmer::MemoryView,
+    fd: i32,
+    stat_ptr: i32,
+) -> Result<i32, GuestMemoryError> {
+    let stat_u64 = validate_guest_out_ptr(view, stat_ptr, 24, 8)?;
+    let raw_bytes = if let Some(stream) = crate::ops::fs_containment::StdioStream::from_fd(fd) {
+        match env.stdio.fd_fdstat_get(stream) {
+            Ok(stat) => stat.to_wasi_bytes(),
+            Err(errno) => return Ok(errno),
+        }
+    } else {
+        let desc = match env.fd_table.get(fd) {
+            Ok(d) => d,
+            Err(errno) => return Ok(errno),
+        };
+        desc.fd_fdstat_get().to_wasi_bytes()
+    };
+    if view.write(stat_u64, &raw_bytes).is_err() {
         return Err(GuestMemoryError::OutOfBounds);
     }
     Ok(crate::ops::fs_containment::WASI_ESUCCESS)
@@ -1516,40 +1615,7 @@ fn load_plugin(wasm_path: &Path, manifest: &Manifest, hash: &str) -> Result<(), 
                     return Ok(crate::ops::fs_containment::WASI_EINVAL);
                 };
                 let view = memory.view(&store);
-                let newoffset_u64 = (newoffset_ptr as u32) as u64;
-                if newoffset_u64 % 8 != 0 {
-                    return Err(GuestMemoryError::Misaligned.to_runtime_error());
-                }
-                let mem_size = view.data_size() as u64;
-                if newoffset_u64.checked_add(8).map_or(true, |end| end > mem_size) {
-                    return Err(GuestMemoryError::OutOfBounds.to_runtime_error());
-                }
-                let mut dummy = [0u8; 8];
-                if view.read(newoffset_u64, &mut dummy).is_err() {
-                    return Err(GuestMemoryError::OutOfBounds.to_runtime_error());
-                }
-                let Ok(whence_u8) = u8::try_from(whence) else {
-                    return Ok(crate::ops::fs_containment::WASI_EINVAL);
-                };
-                if let Some(stream) = crate::ops::fs_containment::StdioStream::from_fd(fd) {
-                    if let Err(errno) = env_data.stdio.rights(stream) {
-                        return Ok(errno);
-                    }
-                    return Ok(crate::ops::fs_containment::WASI_ENOTCAPABLE);
-                }
-                let desc = match env_data.fd_table.get(fd) {
-                    Ok(d) => d,
-                    Err(errno) => return Ok(errno),
-                };
-                match desc.fd_seek(offset, whence_u8) {
-                    Ok(pos) => {
-                        if view.write(newoffset_u64, &pos.to_le_bytes()).is_err() {
-                            return Err(GuestMemoryError::OutOfBounds.to_runtime_error());
-                        }
-                        Ok(crate::ops::fs_containment::WASI_ESUCCESS)
-                    }
-                    Err(errno) => Ok(errno),
-                }
+                wasm_fd_seek(env_data, &view, fd, offset, whence, newoffset_ptr).map_err(|e| e.to_runtime_error())
             }),
             "fd_fdstat_get" => Function::new_typed_with_env(&mut store, &env, |mut env: FunctionEnvMut<Env>, fd: i32, stat_ptr: i32| -> Result<i32, wasmer::RuntimeError> {
                 let (env_data, store) = env.data_and_store_mut();
@@ -1557,34 +1623,7 @@ fn load_plugin(wasm_path: &Path, manifest: &Manifest, hash: &str) -> Result<(), 
                     return Ok(crate::ops::fs_containment::WASI_EINVAL);
                 };
                 let view = memory.view(&store);
-                let stat_u64 = (stat_ptr as u32) as u64;
-                if stat_u64 % 8 != 0 {
-                    return Err(GuestMemoryError::Misaligned.to_runtime_error());
-                }
-                let mem_size = view.data_size() as u64;
-                if stat_u64.checked_add(24).map_or(true, |end| end > mem_size) {
-                    return Err(GuestMemoryError::OutOfBounds.to_runtime_error());
-                }
-                let mut dummy = [0u8; 24];
-                if view.read(stat_u64, &mut dummy).is_err() {
-                    return Err(GuestMemoryError::OutOfBounds.to_runtime_error());
-                }
-                let raw_bytes = if let Some(stream) = crate::ops::fs_containment::StdioStream::from_fd(fd) {
-                    match env_data.stdio.fd_fdstat_get(stream) {
-                        Ok(stat) => stat.to_wasi_bytes(),
-                        Err(errno) => return Ok(errno),
-                    }
-                } else {
-                    let desc = match env_data.fd_table.get(fd) {
-                        Ok(d) => d,
-                        Err(errno) => return Ok(errno),
-                    };
-                    desc.fd_fdstat_get().to_wasi_bytes()
-                };
-                if view.write(stat_u64, &raw_bytes).is_err() {
-                    return Err(GuestMemoryError::OutOfBounds.to_runtime_error());
-                }
-                Ok(crate::ops::fs_containment::WASI_ESUCCESS)
+                wasm_fd_fdstat_get(env_data, &view, fd, stat_ptr).map_err(|e| e.to_runtime_error())
             }),
             "fd_fdstat_set_flags" => Function::new_typed_with_env(&mut store, &env, |mut env: FunctionEnvMut<Env>, fd: i32, flags: i32| -> i32 {
                 let (env_data, _) = env.data_and_store_mut();
@@ -2080,37 +2119,7 @@ fn load_plugin(wasm_path: &Path, manifest: &Manifest, hash: &str) -> Result<(), 
                     return Ok(crate::ops::fs_containment::WASI_EINVAL);
                 };
                 let view = memory.view(&store);
-                let offset_u64 = (offset_ptr as u32) as u64;
-                if offset_u64 % 8 != 0 {
-                    return Err(GuestMemoryError::Misaligned.to_runtime_error());
-                }
-                let mem_size = view.data_size() as u64;
-                if offset_u64.checked_add(8).map_or(true, |end| end > mem_size) {
-                    return Err(GuestMemoryError::OutOfBounds.to_runtime_error());
-                }
-                let mut dummy = [0u8; 8];
-                if view.read(offset_u64, &mut dummy).is_err() {
-                    return Err(GuestMemoryError::OutOfBounds.to_runtime_error());
-                }
-                if let Some(stream) = crate::ops::fs_containment::StdioStream::from_fd(fd) {
-                    if let Err(errno) = env_data.stdio.rights(stream) {
-                        return Ok(errno);
-                    }
-                    return Ok(crate::ops::fs_containment::WASI_ENOTCAPABLE);
-                }
-                let desc = match env_data.fd_table.get(fd) {
-                    Ok(d) => d,
-                    Err(errno) => return Ok(errno),
-                };
-                match desc.fd_tell() {
-                    Ok(pos) => {
-                        if view.write(offset_u64, &pos.to_le_bytes()).is_err() {
-                            return Err(GuestMemoryError::OutOfBounds.to_runtime_error());
-                        }
-                        Ok(crate::ops::fs_containment::WASI_ESUCCESS)
-                    }
-                    Err(errno) => Ok(errno),
-                }
+                wasm_fd_tell(env_data, &view, fd, offset_ptr).map_err(|e| e.to_runtime_error())
             }),
             // unimplemented stub return wasi_enosys until readiness polling is supported
             "poll_oneoff" => Function::new_typed(&mut store, wasi_poll_oneoff),
@@ -3240,5 +3249,300 @@ mod tests {
         }
 
         std::fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn test_b3_2_3_wasmer_guest_abi_traps_and_bit_patterns() {
+        use crate::ops::fs_containment::{
+            open_directory_handle, DescriptorFlags, DescriptorRights, DescriptorState,
+            DescriptorTable, RuntimeFsContext, StdioDescriptors, WasiRights, WASI_EINVAL,
+            WASI_EOVERFLOW, WASI_ESUCCESS,
+        };
+        use wasmer::{FunctionEnv, FunctionEnvMut, RuntimeError};
+
+        fn push_u32_leb(out: &mut Vec<u8>, mut v: u32) {
+            loop {
+                let mut byte = (v & 0x7F) as u8;
+                v >>= 7;
+                if v != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+
+        fn push_str(out: &mut Vec<u8>, s: &str) {
+            push_u32_leb(out, s.len() as u32);
+            out.extend_from_slice(s.as_bytes());
+        }
+
+        fn push_section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
+            out.push(id);
+            push_u32_leb(out, body.len() as u32);
+            out.extend_from_slice(body);
+        }
+
+        // build wasm32 module exporting passthrough wrapper over 8 wasi_snapshot_preview1 import
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+
+        // type section:
+        // 0: (i32, i32, i32, i32) -> i32             [fd_write, fd_read]
+        // 1: (i32, i32, i32, i64, i32) -> i32        [fd_pwrite, fd_pread]
+        // 2: (i32, i32) -> i32                       [fd_filestat_get, fd_tell, fd_fdstat_get]
+        // 3: (i32, i64, i32, i32) -> i32             [fd_seek]
+        let mut type_sec = Vec::new();
+        push_u32_leb(&mut type_sec, 4);
+        type_sec.extend_from_slice(&[0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F]);
+        type_sec.extend_from_slice(&[0x60, 5, 0x7F, 0x7F, 0x7F, 0x7E, 0x7F, 1, 0x7F]);
+        type_sec.extend_from_slice(&[0x60, 2, 0x7F, 0x7F, 1, 0x7F]);
+        type_sec.extend_from_slice(&[0x60, 4, 0x7F, 0x7E, 0x7F, 0x7F, 1, 0x7F]);
+        push_section(&mut wasm, 1, &type_sec);
+
+        // import section: 8 wasi syscall import (func idx 0..=7)
+        let import_specs: [(&str, u32); 8] = [
+            ("fd_write", 0),
+            ("fd_read", 0),
+            ("fd_pwrite", 1),
+            ("fd_pread", 1),
+            ("fd_filestat_get", 2),
+            ("fd_tell", 2),
+            ("fd_fdstat_get", 2),
+            ("fd_seek", 3),
+        ];
+        let mut imp_sec = Vec::new();
+        push_u32_leb(&mut imp_sec, import_specs.len() as u32);
+        for &(name, ty) in &import_specs {
+            push_str(&mut imp_sec, "wasi_snapshot_preview1");
+            push_str(&mut imp_sec, name);
+            imp_sec.push(0x00);
+            push_u32_leb(&mut imp_sec, ty);
+        }
+        push_section(&mut wasm, 2, &imp_sec);
+
+        // function section: 8 local wrapper function (func idx 8..=15)
+        let mut func_sec = Vec::new();
+        push_u32_leb(&mut func_sec, import_specs.len() as u32);
+        for &(_, ty) in &import_specs {
+            push_u32_leb(&mut func_sec, ty);
+        }
+        push_section(&mut wasm, 3, &func_sec);
+
+        // memory section: 1 page (64kb)
+        let mut mem_sec = Vec::new();
+        push_u32_leb(&mut mem_sec, 1);
+        mem_sec.extend_from_slice(&[0x00, 0x01]);
+        push_section(&mut wasm, 5, &mem_sec);
+
+        // export section: memory + call_<name>
+        let mut exp_sec = Vec::new();
+        push_u32_leb(&mut exp_sec, (1 + import_specs.len()) as u32);
+        push_str(&mut exp_sec, "memory");
+        exp_sec.push(0x02);
+        push_u32_leb(&mut exp_sec, 0);
+        for (i, &(name, _)) in import_specs.iter().enumerate() {
+            let exp_name = format!("call_{}", name);
+            push_str(&mut exp_sec, &exp_name);
+            exp_sec.push(0x00);
+            push_u32_leb(&mut exp_sec, (import_specs.len() + i) as u32);
+        }
+        push_section(&mut wasm, 7, &exp_sec);
+
+        // code section: each wrapper forward all local argument and call import idx i
+        let mut code_sec = Vec::new();
+        push_u32_leb(&mut code_sec, import_specs.len() as u32);
+        for (i, &(_, ty)) in import_specs.iter().enumerate() {
+            let arity: u32 = match ty {
+                0 | 3 => 4,
+                1 => 5,
+                2 => 2,
+                _ => unreachable!(),
+            };
+            let mut body = vec![0x00]; // 0 local decl
+            for arg in 0..arity {
+                body.push(0x20); // local.get
+                push_u32_leb(&mut body, arg);
+            }
+            body.push(0x10); // call
+            push_u32_leb(&mut body, i as u32);
+            body.push(0x0B); // end
+            push_u32_leb(&mut code_sec, body.len() as u32);
+            code_sec.extend_from_slice(&body);
+        }
+        push_section(&mut wasm, 10, &code_sec);
+
+        let temp_dir = std::env::temp_dir().join(format!("plug_b323_guest_abi_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let file_path = temp_dir.join("guest_abi.bin");
+        std::fs::write(&file_path, b"0123456789abcdef").unwrap();
+
+        let dir_file = open_directory_handle(&temp_dir).unwrap();
+        let table = DescriptorTable::new_with_preopen(dir_file, "/data");
+        let reg_file = std::fs::OpenOptions::new().read(true).write(true).open(&file_path).unwrap();
+        let reg_state = DescriptorState::new_regular_file(
+            reg_file,
+            DescriptorRights {
+                base: WasiRights::SUPPORTED_REGULAR_FILE_BASE,
+                inheriting: WasiRights::EMPTY,
+            },
+            DescriptorFlags::EMPTY,
+        )
+        .unwrap();
+        let fd4 = table.insert(reg_state).unwrap();
+        assert_eq!(fd4, 4);
+
+        let raw_env = Env {
+            memory: None,
+            permissions: vec!["fs_scoped".to_string()],
+            allowed_commands: Vec::new(),
+            is_trusted: false,
+            scoped_dir: Some(temp_dir.clone()),
+            fd_table: Arc::new(table),
+            stdio: StdioDescriptors::new(),
+            runtime_fs_ctx: RuntimeFsContext::shared(),
+        };
+
+        let mut store = Store::new(Cranelift::default());
+        let env = FunctionEnv::new(&mut store, raw_env);
+        let import_object = imports! {
+            "wasi_snapshot_preview1" => {
+                "fd_write" => Function::new_typed_with_env(&mut store, &env, |mut env: FunctionEnvMut<Env>, fd: i32, iovs_ptr: i32, iovs_len: i32, nwritten: i32| -> Result<i32, RuntimeError> {
+                    let (env_data, store) = env.data_and_store_mut();
+                    let view = env_data.memory.as_ref().unwrap().view(&store);
+                    wasm_fd_write(env_data, &view, fd, iovs_ptr, iovs_len, nwritten).map_err(|e| e.to_runtime_error())
+                }),
+                "fd_read" => Function::new_typed_with_env(&mut store, &env, |mut env: FunctionEnvMut<Env>, fd: i32, iovs_ptr: i32, iovs_len: i32, nread: i32| -> Result<i32, RuntimeError> {
+                    let (env_data, store) = env.data_and_store_mut();
+                    let view = env_data.memory.as_ref().unwrap().view(&store);
+                    wasm_fd_read(env_data, &view, fd, iovs_ptr, iovs_len, nread).map_err(|e| e.to_runtime_error())
+                }),
+                "fd_pwrite" => Function::new_typed_with_env(&mut store, &env, |mut env: FunctionEnvMut<Env>, fd: i32, iovs_ptr: i32, iovs_len: i32, offset: i64, nwritten: i32| -> Result<i32, RuntimeError> {
+                    let (env_data, store) = env.data_and_store_mut();
+                    let view = env_data.memory.as_ref().unwrap().view(&store);
+                    wasm_fd_pwrite(env_data, &view, fd, iovs_ptr, iovs_len, offset, nwritten).map_err(|e| e.to_runtime_error())
+                }),
+                "fd_pread" => Function::new_typed_with_env(&mut store, &env, |mut env: FunctionEnvMut<Env>, fd: i32, iovs_ptr: i32, iovs_len: i32, offset: i64, nread: i32| -> Result<i32, RuntimeError> {
+                    let (env_data, store) = env.data_and_store_mut();
+                    let view = env_data.memory.as_ref().unwrap().view(&store);
+                    wasm_fd_pread(env_data, &view, fd, iovs_ptr, iovs_len, offset, nread).map_err(|e| e.to_runtime_error())
+                }),
+                "fd_filestat_get" => Function::new_typed_with_env(&mut store, &env, |mut env: FunctionEnvMut<Env>, fd: i32, buf_ptr: i32| -> Result<i32, RuntimeError> {
+                    let (env_data, store) = env.data_and_store_mut();
+                    let view = env_data.memory.as_ref().unwrap().view(&store);
+                    wasm_fd_filestat_get(env_data, &view, fd, buf_ptr).map_err(|e| e.to_runtime_error())
+                }),
+                "fd_tell" => Function::new_typed_with_env(&mut store, &env, |mut env: FunctionEnvMut<Env>, fd: i32, offset_ptr: i32| -> Result<i32, RuntimeError> {
+                    let (env_data, store) = env.data_and_store_mut();
+                    let view = env_data.memory.as_ref().unwrap().view(&store);
+                    wasm_fd_tell(env_data, &view, fd, offset_ptr).map_err(|e| e.to_runtime_error())
+                }),
+                "fd_fdstat_get" => Function::new_typed_with_env(&mut store, &env, |mut env: FunctionEnvMut<Env>, fd: i32, stat_ptr: i32| -> Result<i32, RuntimeError> {
+                    let (env_data, store) = env.data_and_store_mut();
+                    let view = env_data.memory.as_ref().unwrap().view(&store);
+                    wasm_fd_fdstat_get(env_data, &view, fd, stat_ptr).map_err(|e| e.to_runtime_error())
+                }),
+                "fd_seek" => Function::new_typed_with_env(&mut store, &env, |mut env: FunctionEnvMut<Env>, fd: i32, offset: i64, whence: i32, newoffset_ptr: i32| -> Result<i32, RuntimeError> {
+                    let (env_data, store) = env.data_and_store_mut();
+                    let view = env_data.memory.as_ref().unwrap().view(&store);
+                    wasm_fd_seek(env_data, &view, fd, offset, whence, newoffset_ptr).map_err(|e| e.to_runtime_error())
+                }),
+            }
+        };
+
+        let module = Module::new(&store, &wasm).unwrap();
+        let instance = Instance::new(&mut store, &module, &import_object).unwrap();
+        let memory = instance.exports.get_memory("memory").unwrap().clone();
+        env.as_mut(&mut store).memory = Some(memory.clone());
+
+        let call_fd_write = instance.exports.get_typed_function::<(i32, i32, i32, i32), i32>(&store, "call_fd_write").unwrap();
+        let call_fd_read = instance.exports.get_typed_function::<(i32, i32, i32, i32), i32>(&store, "call_fd_read").unwrap();
+        let call_fd_pwrite = instance.exports.get_typed_function::<(i32, i32, i32, i64, i32), i32>(&store, "call_fd_pwrite").unwrap();
+        let call_fd_pread = instance.exports.get_typed_function::<(i32, i32, i32, i64, i32), i32>(&store, "call_fd_pread").unwrap();
+        let call_fd_filestat_get = instance.exports.get_typed_function::<(i32, i32), i32>(&store, "call_fd_filestat_get").unwrap();
+        let call_fd_tell = instance.exports.get_typed_function::<(i32, i32), i32>(&store, "call_fd_tell").unwrap();
+        let call_fd_fdstat_get = instance.exports.get_typed_function::<(i32, i32), i32>(&store, "call_fd_fdstat_get").unwrap();
+        let call_fd_seek = instance.exports.get_typed_function::<(i32, i64, i32, i32), i32>(&store, "call_fd_seek").unwrap();
+
+        // prepare valid guest payload and descriptor vector
+        {
+            let view = memory.view(&store);
+            view.write(0x100, b"AB").unwrap();
+            view.write(0x20, &0x100u32.to_le_bytes()).unwrap();
+            view.write(0x24, &2u32.to_le_bytes()).unwrap();
+            // ciovec with huge out of bound length must trap before host allocation
+            view.write(0x40, &0x100u32.to_le_bytes()).unwrap();
+            view.write(0x44, &0x7FFF_0000u32.to_le_bytes()).unwrap();
+            // ciovec with 32 bit pointer overflow (0xffff_fff0 + 0x20)
+            view.write(0x60, &0xFFFF_FFF0u32.to_le_bytes()).unwrap();
+            view.write(0x64, &0x20u32.to_le_bytes()).unwrap();
+            // zero length vector with arbitrary invalid misaligned pointer
+            view.write(0x80, &0xFFFF_FFFFu32.to_le_bytes()).unwrap();
+            view.write(0x84, &0u32.to_le_bytes()).unwrap();
+            // valid read vector
+            view.write(0xA0, &0x200u32.to_le_bytes()).unwrap();
+            view.write(0xA4, &4u32.to_le_bytes()).unwrap();
+        }
+
+        // 1. oob pointer invoke wasmer host user trap via runtime error
+        let err = call_fd_write.call(&mut store, fd4, 0x10000, 1, 0x10).unwrap_err();
+        assert!(err.message().contains("out of bounds"));
+        let err = call_fd_write.call(&mut store, fd4, 0x20, 1, 0x10000).unwrap_err();
+        assert!(err.message().contains("out of bounds"));
+        let err = call_fd_write.call(&mut store, fd4, 0x40, 1, 0x10).unwrap_err();
+        assert!(err.message().contains("out of bounds"));
+        let err = call_fd_read.call(&mut store, fd4, 0x10000, 1, 0x10).unwrap_err();
+        assert!(err.message().contains("out of bounds"));
+        let err = call_fd_filestat_get.call(&mut store, fd4, 0x10000).unwrap_err();
+        assert!(err.message().contains("out of bounds"));
+
+        // 2. misaligned pointer invoke host user trap across vector and metadata syscall
+        let err = call_fd_write.call(&mut store, fd4, 0x21, 1, 0x10).unwrap_err();
+        assert!(err.message().contains("misaligned"));
+        let err = call_fd_write.call(&mut store, fd4, 0x20, 1, 0x11).unwrap_err();
+        assert!(err.message().contains("misaligned"));
+        let err = call_fd_filestat_get.call(&mut store, fd4, 0x104).unwrap_err();
+        assert!(err.message().contains("misaligned"));
+        let err = call_fd_tell.call(&mut store, fd4, 0x104).unwrap_err();
+        assert!(err.message().contains("misaligned"));
+        let err = call_fd_fdstat_get.call(&mut store, fd4, 0x104).unwrap_err();
+        assert!(err.message().contains("misaligned"));
+        let err = call_fd_seek.call(&mut store, fd4, 0, 0, 0x104).unwrap_err();
+        assert!(err.message().contains("misaligned"));
+
+        // 3. pointer arithmetic overflow invoke host user trap cleanly
+        let err = call_fd_write.call(&mut store, fd4, -4i32, 2, 0x10).unwrap_err();
+        assert!(err.message().contains("overflow"));
+        let err = call_fd_write.call(&mut store, fd4, 0x60, 1, 0x10).unwrap_err();
+        assert!(err.message().contains("overflow"));
+        let err = call_fd_read.call(&mut store, fd4, -4i32, 2, 0x10).unwrap_err();
+        assert!(err.message().contains("overflow"));
+        let err = call_fd_filestat_get.call(&mut store, fd4, -8i32).unwrap_err();
+        assert!(err.message().contains("overflow"));
+
+        // 4. zero count array and zero length element with invalid unused pointer do not trap
+        assert_eq!(call_fd_write.call(&mut store, fd4, -1i32, 0, 0x10).unwrap(), WASI_ESUCCESS);
+        assert_eq!(call_fd_read.call(&mut store, fd4, -1i32, 0, 0x10).unwrap(), WASI_ESUCCESS);
+        assert_eq!(call_fd_write.call(&mut store, fd4, 0x80, 1, 0x10).unwrap(), WASI_ESUCCESS);
+        assert_eq!(call_fd_read.call(&mut store, fd4, 0x80, 1, 0x10).unwrap(), WASI_ESUCCESS);
+
+        // 5. unsigned pointer count and filesize bit pattern preserved in guest invocation
+        let err_high = call_fd_filestat_get.call(&mut store, fd4, i32::MIN).unwrap_err();
+        assert!(err_high.message().contains("out of bounds"));
+        assert_eq!(call_fd_write.call(&mut store, fd4, 0x20, -1i32, 0x10).unwrap(), WASI_EINVAL);
+        assert_eq!(call_fd_pread.call(&mut store, fd4, 0xA0, 1, -1i64, 0x10).unwrap(), WASI_EOVERFLOW);
+        assert_eq!(call_fd_pwrite.call(&mut store, fd4, 0x20, 1, -1i64, 0x10).unwrap(), WASI_EOVERFLOW);
+
+        // append mode pwrite ignore u64 max bit pattern and append at eof
+        {
+            let desc = env.as_ref(&store).fd_table.get(fd4).unwrap();
+            assert_eq!(desc.set_fd_flags(DescriptorFlags::APPEND), Ok(()));
+        }
+        assert_eq!(call_fd_pwrite.call(&mut store, fd4, 0x20, 1, -1i64, 0x10).unwrap(), WASI_ESUCCESS);
+        assert_eq!(std::fs::read(&file_path).unwrap(), b"0123456789abcdefAB");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -142,17 +142,22 @@ pub struct FileBasicInformation {
 }
 
 const FILE_BASIC_INFORMATION_CLASS: u32 = 4;
-const WINDOWS_TICK: u64 = 10_000_000;
-const SECS_BETWEEN_1601_AND_1970: u64 = 11_644_473_600;
-const TICKS_BETWEEN_1601_AND_1970: i64 = (SECS_BETWEEN_1601_AND_1970 * WINDOWS_TICK) as i64;
+const WINDOWS_TICK_I128: i128 = 10_000_000;
+const SECS_BETWEEN_1601_AND_1970_I128: i128 = 11_644_473_600;
+const TICKS_BETWEEN_1601_AND_1970_I128: i128 =
+    SECS_BETWEEN_1601_AND_1970_I128 * WINDOWS_TICK_I128;
 
-// convert windows nt timestamp in 100ns unit to unix epoch nanosecond
-fn windows_time_to_unix_nanos(win_time: i64) -> u64 {
-    if win_time > TICKS_BETWEEN_1601_AND_1970 {
-        let delta_ticks = (win_time - TICKS_BETWEEN_1601_AND_1970) as u64;
-        delta_ticks.saturating_mul(100)
+// convert windows nt timestamp in 100ns unit to unix epoch nanosecond using i128 intermediate
+pub(crate) fn windows_time_to_unix_nanos(win_time: i64) -> u64 {
+    let delta_ticks = (win_time as i128) - TICKS_BETWEEN_1601_AND_1970_I128;
+    if delta_ticks <= 0 {
+        return 0;
+    }
+    let nanos = delta_ticks.saturating_mul(100);
+    if nanos >= u64::MAX as i128 {
+        u64::MAX
     } else {
-        0
+        nanos as u64
     }
 }
 
@@ -785,10 +790,8 @@ pub fn query_file_identity(file: &std::fs::File) -> Result<NtfsFileIdentity, Was
     query_ntfs_file_identity(handle)
 }
 
-// query file timestamp including change time from nt kernel
-pub fn query_file_timestamps(file: &std::fs::File) -> Result<(u64, u64, u64), WasiErrno> {
-    use std::os::windows::io::AsRawHandle;
-    let handle = file.as_raw_handle() as *mut std::ffi::c_void;
+// query timestamp including change time from raw nt handle
+pub(crate) fn query_handle_timestamps(handle: *mut std::ffi::c_void) -> Result<(u64, u64, u64), WasiErrno> {
     if handle.is_null() || handle as isize == -1 {
         return Err(WASI_EBADF);
     }
@@ -807,13 +810,24 @@ pub fn query_file_timestamps(file: &std::fs::File) -> Result<(u64, u64, u64), Wa
         )
     };
     if status != STATUS_SUCCESS || io_status.status != STATUS_SUCCESS {
-        return Err(map_ntstatus_to_wasi(status));
+        let fail_status = if status != STATUS_SUCCESS {
+            status
+        } else {
+            io_status.status
+        };
+        return Err(map_ntstatus_to_wasi(fail_status));
     }
     let info = unsafe { basic_info.assume_init() };
     let atim = windows_time_to_unix_nanos(info.last_access_time);
     let mtim = windows_time_to_unix_nanos(info.last_write_time);
     let ctim = windows_time_to_unix_nanos(info.change_time);
     Ok((atim, mtim, ctim))
+}
+
+// query file timestamp including change time from nt kernel
+pub fn query_file_timestamps(file: &std::fs::File) -> Result<(u64, u64, u64), WasiErrno> {
+    use std::os::windows::io::AsRawHandle;
+    query_handle_timestamps(file.as_raw_handle() as *mut std::ffi::c_void)
 }
 
 #[derive(Clone)]
@@ -2650,5 +2664,34 @@ mod tests {
         assert_eq!(u64::from_le_bytes(buf[40..48].try_into().unwrap()), atim);
         assert_eq!(u64::from_le_bytes(buf[48..56].try_into().unwrap()), mtim);
         assert_eq!(u64::from_le_bytes(buf[56..64].try_into().unwrap()), ctim);
+    }
+
+    #[test]
+    fn test_b3_2_windows_changetime_conversion_edge_cases_and_query_failure() {
+        // verify negative and pre unix epoch timestamp clamp cleanly to 0 without underflow
+        assert_eq!(windows_time_to_unix_nanos(i64::MIN), 0);
+        assert_eq!(windows_time_to_unix_nanos(-1), 0);
+        assert_eq!(windows_time_to_unix_nanos(0), 0);
+        assert_eq!(windows_time_to_unix_nanos(TICKS_BETWEEN_1601_AND_1970_I128 as i64 - 1), 0);
+        assert_eq!(windows_time_to_unix_nanos(TICKS_BETWEEN_1601_AND_1970_I128 as i64), 0);
+
+        // verify exact post epoch conversion
+        assert_eq!(
+            windows_time_to_unix_nanos(TICKS_BETWEEN_1601_AND_1970_I128 as i64 + 12_345),
+            1_234_500
+        );
+
+        // verify maximum representable u64 boundary and i64 max overflow saturation
+        let max_u64_ticks = TICKS_BETWEEN_1601_AND_1970_I128 + ((u64::MAX as i128) / 100);
+        assert_eq!(windows_time_to_unix_nanos(max_u64_ticks as i64), (u64::MAX / 100) * 100);
+        assert_eq!(windows_time_to_unix_nanos(i64::MAX), u64::MAX);
+
+        // verify ntqueryinformationfile failure handling on invalid handle
+        assert_eq!(query_handle_timestamps(std::ptr::null_mut()), Err(WASI_EBADF));
+        assert_eq!(query_handle_timestamps((-1isize) as *mut std::ffi::c_void), Err(WASI_EBADF));
+        let bogus_handle = 0x7FFF_FFFCusize as *mut std::ffi::c_void;
+        let query_err = query_handle_timestamps(bogus_handle).unwrap_err();
+        assert_ne!(query_err, WASI_ESUCCESS);
+        assert_eq!(query_err, WASI_EIO);
     }
 }

@@ -67,7 +67,7 @@ fn save_config(data_dir: &Path, cfg: &PytbConfig) -> Result<(), String> {
 }
 
 fn cmd_serve(data_dir: &Path) -> Result<(), String> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    ca::ensure_crypto_provider();
     let cfg = load_config(data_dir);
     let port = cfg.proxy_port;
     let ca_dir = data_dir.join("ca");
@@ -151,7 +151,7 @@ fn cmd_stop(data_dir: &Path) -> Result<(), String> {
 }
 
 fn cmd_status(data_dir: &Path) -> Result<(), String> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    ca::ensure_crypto_provider();
     let cfg = load_config(data_dir);
     let ca = CaAuthority::load_or_create(&data_dir.join("ca"))?;
     let (ca_trusted, ca_msg) = setup::ca_status(&ca);
@@ -280,7 +280,7 @@ fn main() {
         "status" => cmd_status(&data_dir),
         "doctor" => cmd_doctor(&data_dir),
         "setup" => {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            ca::ensure_crypto_provider();
             let cfg = load_config(&data_dir);
             let ca = CaAuthority::load_or_create(&data_dir.join("ca"));
             match ca {
@@ -311,14 +311,14 @@ fn main() {
             cmd_stop(&data_dir)
         }
         "ca-install" => {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            ca::ensure_crypto_provider();
             CaAuthority::load_or_create(&data_dir.join("ca"))
                 .and_then(|ca| setup::ca_install(&data_dir.join("ca"), &ca))
                 .map(|m| println!("[CA] {}", m))
         }
         "ca-uninstall" => setup::ca_uninstall().map(|m| println!("[CA] {}", m)),
         "ca-status" => {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            ca::ensure_crypto_provider();
             CaAuthority::load_or_create(&data_dir.join("ca")).map(|ca| {
                 let (ok, msg) = setup::ca_status(&ca);
                 println!("Root CA: {} ({})", if ok { "TRUSTED" } else { "UNTRUSTED" }, msg);

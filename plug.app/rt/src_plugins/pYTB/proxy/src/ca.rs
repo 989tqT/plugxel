@@ -31,11 +31,18 @@ const OID_SERVER_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
 pub struct CaAuthority {
     pub ca_cert_der: Vec<u8>,
     ca_cert_pem: String,
+    #[cfg(test)]
     ca_key_pkcs8: Vec<u8>,
     ca_key_pair: EcdsaKeyPair,
     ca_ski: [u8; 20],
     rng: SystemRandom,
     leaf_cache: Mutex<HashMap<String, Arc<ServerConfig>>>,
+}
+
+// install ring tls crypto provider (avoids nasm dependency on windows-gnu)
+#[allow(deprecated)]
+pub fn ensure_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 impl CaAuthority {
@@ -108,6 +115,7 @@ impl CaAuthority {
         Ok(Self {
             ca_cert_der,
             ca_cert_pem,
+            #[cfg(test)]
             ca_key_pkcs8: pkcs8.as_ref().to_vec(),
             ca_key_pair: key_pair,
             ca_ski,
@@ -140,6 +148,7 @@ impl CaAuthority {
         Ok(Self {
             ca_cert_der: first_cert.as_ref().to_vec(),
             ca_cert_pem: crt_pem.to_string(),
+            #[cfg(test)]
             ca_key_pkcs8: key_bytes,
             ca_key_pair: key_pair,
             ca_ski,
@@ -246,6 +255,7 @@ impl CaAuthority {
         Ok(Arc::new(cfg))
     }
 
+    #[cfg(test)]
     pub fn export_key_pkcs8_len(&self) -> usize {
         self.ca_key_pkcs8.len()
     }
@@ -497,7 +507,7 @@ mod tests {
 
     #[test]
     fn test_ca_and_leaf_certificate_verified_by_rustls_webpki() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        super::ensure_crypto_provider();
         let tmp = std::env::temp_dir().join(format!("pYTB_ca_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let auth = CaAuthority::load_or_create(&tmp).unwrap();

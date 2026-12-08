@@ -100,10 +100,12 @@ def build(toolchain_name=None, headless_test=False):
     if resolved_rustc:
         import hashlib
         for root, dirs, files in os.walk(src_plugins_dir):
-            # prune cargo companion crates (e.g. src_plugins/pYTB/proxy)
+            # prune hidden dirs, cargo build/target artifacts, and companion cargo crates
             dirs[:] = [
                 d for d in dirs
-                if d != "proxy" and not os.path.exists(os.path.join(root, d, "Cargo.toml"))
+                if not d.startswith(".")
+                and d not in ("target", "proxy", "build")
+                and not os.path.exists(os.path.join(root, d, "Cargo.toml"))
             ]
             for filename in files:
                 if not filename.endswith(".rs") or filename.startswith("."):
@@ -137,6 +139,7 @@ def build(toolchain_name=None, headless_test=False):
                     with open(out_wasm, "rb") as wf:
                         wasm_bytes = wf.read()
                     pytb_sha = hashlib.sha256(wasm_bytes).hexdigest()
+                    shutil.copy2(out_wasm, os.path.join(plugin_out_dir, name))
                     hash_file_path = os.path.join(RUST_APP_DIR, "pYTB_adblock_hash.txt")
                     with open(hash_file_path, "w") as hf:
                         hf.write(pytb_sha)

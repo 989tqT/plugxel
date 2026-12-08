@@ -64,6 +64,9 @@ plugins/*/
 !plugins/.gitkeep
 !plugins/plugin.toml
 !plugins/pTerm
+!plugins/pYTB-adblock/
+plugins/pYTB-adblock/*
+!plugins/pYTB-adblock/pYTB-adblock
 
 # ── python ───────────────────────────────────────────────────────────────────
 __pycache__/

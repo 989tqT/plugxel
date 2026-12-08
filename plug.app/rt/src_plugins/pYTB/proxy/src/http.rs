@@ -43,6 +43,7 @@ impl HttpMessage {
         (method, target)
     }
 
+    #[cfg(test)]
     pub fn status_code(&self) -> u16 {
         self.start_line
             .split_whitespace()
@@ -106,28 +107,6 @@ pub fn read_request<R: Read>(reader: &mut BufReader<R>) -> Result<Option<HttpMes
         return Ok(None);
     };
     let body = read_body_for_headers(reader, &headers, false)?;
-    Ok(Some(HttpMessage {
-        start_line,
-        headers,
-        body,
-    }))
-}
-
-pub fn read_response<R: Read>(reader: &mut BufReader<R>, is_head_req: bool) -> Result<Option<HttpMessage>, String> {
-    let Some((start_line, headers)) = read_headers_only(reader)? else {
-        return Ok(None);
-    };
-    let status = start_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    let no_body = is_head_req || (100..200).contains(&status) || status == 204 || status == 304;
-    let body = if no_body {
-        Vec::new()
-    } else {
-        read_body_for_headers(reader, &headers, true)?
-    };
     Ok(Some(HttpMessage {
         start_line,
         headers,

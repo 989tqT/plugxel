@@ -66,8 +66,8 @@ def build_rust_plugins(tools, env):
         if f.stem.startswith("."):
             continue
         rel_parts = f.relative_to(src_plugins_dir).parts
-        # skip cargo companion crates such as src_plugins/pYTB/proxy
-        if "proxy" in rel_parts[:-1]:
+        # skip hidden dirs (e.g. .host), build/target dirs, and companion cargo crates
+        if any(part.startswith(".") for part in rel_parts[:-1]) or any(part in ("target", "proxy", "build") for part in rel_parts[:-1]):
             continue
         if any((p / "Cargo.toml").exists() for p in f.parents if src_plugins_dir in p.parents):
             continue
@@ -100,6 +100,7 @@ def build_rust_plugins(tools, env):
             print(f"[WASM] Set pTerm hardcoded trust hash: {canonical_hash}")
         elif name == "pYTB-adblock":
             computed_sha = hashlib.sha256(out_wasm.read_bytes()).hexdigest()
+            shutil.copy2(out_wasm, plugin_out_dir / name)
             hash_file_path = RUST_DIR / "pYTB_adblock_hash.txt"
             with open(hash_file_path, "w", encoding="utf-8") as hf:
                 hf.write(computed_sha)

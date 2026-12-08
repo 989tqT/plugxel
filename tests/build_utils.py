@@ -12,6 +12,7 @@ def compile_wasm_plugin(src_file: Path, dest_wasm: Path) -> bool:
             "--target", "wasm32-unknown-unknown",
             "--crate-type", "cdylib",
             "--crate-name", crate_name,
+            "-A", "non_snake_case",
             "-C", "opt-level=z",
             "-C", "lto=true",
             "-C", "link-arg=--allow-undefined",

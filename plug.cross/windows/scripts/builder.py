@@ -65,6 +65,12 @@ def build_rust_plugins(tools, env):
     for f in src_plugins_dir.rglob("*.rs"):
         if f.stem.startswith("."):
             continue
+        rel_parts = f.relative_to(src_plugins_dir).parts
+        # skip hidden dirs (e.g. .host), build/target dirs, and companion cargo crates
+        if any(part.startswith(".") for part in rel_parts[:-1]) or any(part in ("target", "proxy", "build") for part in rel_parts[:-1]):
+            continue
+        if any((p / "Cargo.toml").exists() for p in f.parents if src_plugins_dir in p.parents):
+            continue
         
         name = f.stem
         hash_val = hashlib.md5(name.encode()).hexdigest()[:8]

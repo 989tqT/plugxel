@@ -100,6 +100,13 @@ def build(toolchain_name=None, headless_test=False):
     if resolved_rustc:
         import hashlib
         for root, dirs, files in os.walk(src_plugins_dir):
+            # prune hidden dirs, cargo build/target artifacts, and companion cargo crates
+            dirs[:] = [
+                d for d in dirs
+                if not d.startswith(".")
+                and d not in ("target", "proxy", "build")
+                and not os.path.exists(os.path.join(root, d, "Cargo.toml"))
+            ]
             for filename in files:
                 if not filename.endswith(".rs") or filename.startswith("."):
                     continue

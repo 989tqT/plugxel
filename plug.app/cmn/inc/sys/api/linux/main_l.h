@@ -16,6 +16,7 @@ struct DisplayLine {
     std::string text;
     ColorRGB color;
     bool is_continuation = false;
+    bool is_live_frame = false;
 };
 
 struct TabState {

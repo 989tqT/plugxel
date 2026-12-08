@@ -20,6 +20,7 @@
 #include <sys/api/windows/cmp/u_lbl.h>
 #include <sys/api/windows/cmp/clipboard.h>
 #include <sys/api/windows/cmp/effects/m_hover.h>
+#include <sys/api/windows/tab_state.hpp>
 #include <queue>
 
 extern "C" {
@@ -29,33 +30,6 @@ extern "C" {
 }
 
 ui_state_t g_main_w_state = {0};
-
-struct DisplayLine {
-    std::wstring text;
-    COLORREF color;
-    bool is_continuation = false;
-};
-
-struct TabState {
-    std::wstring title = L"";
-    std::vector<DisplayLine> raw_lines;
-    std::vector<DisplayLine> wrapped_lines;
-    std::string input_buffer = "";
-    float content_scroll = 0.0f;
-    float content_scroll_target = 0.0f;
-    int content_total_height = 0;
-    bool user_scrolled = false;
-    bool request_scroll_to_bottom = true;
-    bool follow_on_output = true;
-    int input_cursor = 0;
-    std::string plugin_owner = "";
-    std::wstring cwd = L""; // Current Working Directory for Native mode
-    std::wstring status_banner = L"";
-};
-
-static inline int tab_status_height(const TabState& t) {
-    return t.status_banner.empty() ? 0 : 48;
-}
 
 HWND g_hwnd = NULL;
 HFONT g_mono_font = NULL;
@@ -75,8 +49,15 @@ static bool g_min_btn_hover = false;
 #define WM_APP_TRAY_CALLBACK (WM_APP + 30)
 #define WM_APP_TRAY_HIDE     (WM_APP + 31)
 #define WM_APP_TRAY_SHOW     (WM_APP + 32)
+#define WM_APP_UPSERT_LIVE   (WM_APP + 33)
 #define IDM_TRAY_OPEN        40001
 #define IDM_TRAY_EXIT        40002
+
+struct LiveUpsertPayload {
+    std::string owner;
+    COLORREF col;
+    std::wstring text;
+};
 
 static inline RECT header_min_btn_rect(const RECT& r) {
     return RECT{r.right - 44, r.top + 8, r.right - 16, r.top + 36};
@@ -116,16 +97,17 @@ extern "C" int main_w_print_tab(void) {
 }
 
 extern "C" void main_w_set_tab_cwd(int tab_idx, const char* path) {
-    if (tab_idx < 0 || tab_idx >= (int)g_tabs.size()) return;
-    if (!path) {
-        g_tabs[tab_idx].cwd = L"";
-        return;
+    std::wstring wpath;
+    if (path && *path) {
+        int len = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+        if (len > 0) {
+            wpath.resize(len);
+            MultiByteToWideChar(CP_UTF8, 0, path, -1, &wpath[0], len);
+            if (!wpath.empty() && wpath.back() == L'\0') wpath.pop_back();
+        }
     }
-    int len = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
-    if (len > 0) {
-        std::wstring wpath(len, 0);
-        MultiByteToWideChar(CP_UTF8, 0, path, -1, &wpath[0], len);
-        if (!wpath.empty() && wpath.back() == L'\0') wpath.pop_back();
+    std::lock_guard<std::mutex> lk(g_mutex);
+    if (tab_idx >= 0 && tab_idx < (int)g_tabs.size()) {
         g_tabs[tab_idx].cwd = wpath;
     }
 }
@@ -386,7 +368,7 @@ void push_line(const std::wstring& s, COLORREF color) {
     rewrap_tab(g_active_tab, content_width);
 
     if (t.follow_on_output || !t.user_scrolled) {
-        int avail = (rc.bottom - rc.top) - (44 + 28 + tab_status_height(t) + 8) - 12;
+        int avail = (rc.bottom - rc.top) - (44 + 28 + 8) - 12;
         if (avail < 0) avail = 0;
         int diff = t.content_total_height - avail;
         if (diff < 0) diff = 0;
@@ -409,7 +391,7 @@ void push_line_tab(int tabidx, const std::wstring& s, COLORREF color) {
     rewrap_tab(tabidx, content_width);
 
     if (t.follow_on_output || !t.user_scrolled) {
-        int avail = (rc.bottom - rc.top) - (44 + 28 + tab_status_height(t) + 8) - 12;
+        int avail = (rc.bottom - rc.top) - (44 + 28 + 8) - 12;
         if (avail < 0) avail = 0;
         int diff = t.content_total_height - avail;
         if (diff < 0) diff = 0;
@@ -452,7 +434,8 @@ static void render(HDC hdc) {
     bool tab_user_scrolled = false;
     bool tab_request_scroll_to_bottom = false;
     bool tab_follow_on_output = false; (void)tab_follow_on_output;
-    std::wstring status_banner_copy;
+    std::wstring prompt_base_copy = L"<~>";
+    int input_cursor_copy = 0;
     {
         std::lock_guard<std::mutex> lk(g_mutex);
         if (g_tabs.empty()) {
@@ -466,13 +449,16 @@ static void render(HDC hdc) {
         for (const auto &t : g_tabs) tab_titles.push_back(t.title);
         lines_copy = g_tabs[active_index].wrapped_lines;
         input_copy = g_tabs[active_index].input_buffer;
+        input_cursor_copy = g_tabs[active_index].input_cursor;
         tab_content_scroll = g_tabs[active_index].content_scroll;
         tab_content_scroll_target = g_tabs[active_index].content_scroll_target;
         tab_content_total_height = g_tabs[active_index].content_total_height;
         tab_user_scrolled = g_tabs[active_index].user_scrolled;
         tab_request_scroll_to_bottom = g_tabs[active_index].request_scroll_to_bottom;
         tab_follow_on_output = g_tabs[active_index].follow_on_output;
-        status_banner_copy = g_tabs[active_index].status_banner;
+        if (!g_tabs[active_index].cwd.empty()) {
+            prompt_base_copy = g_tabs[active_index].cwd + L">";
+        }
     }
 
     g_content_scroll = tab_content_scroll;
@@ -527,40 +513,7 @@ static void render(HDC hdc) {
     int char_w = az.cx;
     int line_h = az.cy + 6;
 
-    int status_h = status_banner_copy.empty() ? 0 : 48;
-    if (status_h > 0) {
-        RECT panel = {r.left + 16, tabr.bottom + 2, r.right - 16, tabr.bottom + 46};
-        HBRUSH pbr = CreateSolidBrush(RGB(22, 27, 34));
-        FillRect(hdc, &panel, pbr);
-        DeleteObject(pbr);
-
-        bool is_offline = status_banner_copy.find(L"OFFLINE") != std::wstring::npos;
-        COLORREF accent = is_offline ? RGB(248, 113, 113) : RGB(74, 222, 128);
-        RECT bar = {panel.left, panel.top, panel.left + 3, panel.bottom};
-        HBRUSH abr = CreateSolidBrush(accent);
-        FillRect(hdc, &bar, abr);
-        DeleteObject(abr);
-
-        RECT bdr = {panel.left, panel.bottom, panel.right, panel.bottom + 1};
-        HBRUSH bbr = CreateSolidBrush(RGB(45, 55, 72));
-        FillRect(hdc, &bdr, bbr);
-        DeleteObject(bbr);
-
-        size_t nl_pos = status_banner_copy.find(L'\n');
-        std::wstring s1 = (nl_pos == std::wstring::npos) ? status_banner_copy : status_banner_copy.substr(0, nl_pos);
-        std::wstring s2 = (nl_pos == std::wstring::npos) ? L"" : status_banner_copy.substr(nl_pos + 1);
-
-        RECT sr1 = {panel.left + 10, panel.top + 4, panel.right - 8, panel.top + 24};
-        SetTextColor(hdc, is_offline ? RGB(252, 185, 185) : RGB(210, 248, 222));
-        DrawTextW(hdc, s1.c_str(), (int)s1.size(), &sr1, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
-        if (!s2.empty()) {
-            RECT sr2 = {panel.left + 10, panel.top + 24, panel.right - 8, panel.bottom - 2};
-            SetTextColor(hdc, RGB(155, 180, 200));
-            DrawTextW(hdc, s2.c_str(), (int)s2.size(), &sr2, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
-        }
-    }
-
-    RECT content = r; content.top = tabr.bottom + status_h; content.left = r.left + 16; content.right = r.right - 16; content.bottom = r.bottom - 8;
+    RECT content = r; content.top = tabr.bottom; content.left = r.left + 16; content.right = r.right - 16; content.bottom = r.bottom - 8;
     COLORREF content_bg_color = RGB(16,16,16);
     HBRUSH content_bg = CreateSolidBrush(content_bg_color);
     FillRect(hdc, &content, content_bg);
@@ -581,7 +534,7 @@ static void render(HDC hdc) {
     int chars_per_line = (content.right - content.left) / char_w;
     if (chars_per_line <= 0) chars_per_line = 1;
 
-    std::wstring prompt_p = user_prm_get() + L" ";
+    std::wstring prompt_p = prompt_base_copy + L" ";
     int prompt_len = (int)prompt_p.size();
 
     int saved_dc = SaveDC(hdc);
@@ -629,7 +582,7 @@ static void render(HDC hdc) {
 
     } else {
 
-        std::wstring prompt = user_prm_get() + L" ➜ ";
+        std::wstring prompt = prompt_base_copy + L" ➜ ";
         int live_prompt_len = (int)prompt.size();
         std::wstring win;
         if (!input_copy.empty()) {
@@ -639,11 +592,9 @@ static void render(HDC hdc) {
         }
 
         int cursor_wchar_pos = 0;
-        {
-            std::lock_guard<std::mutex> lk(g_mutex);
-            if (active_index >= 0 && g_tabs[active_index].input_cursor > 0) {
-                cursor_wchar_pos = MultiByteToWideChar(CP_UTF8, 0, input_copy.c_str(), g_tabs[active_index].input_cursor, NULL, 0);
-            }
+        if (input_cursor_copy > 0 && !input_copy.empty()) {
+            int clamped_bytes = std::min(input_cursor_copy, (int)input_copy.size());
+            cursor_wchar_pos = MultiByteToWideChar(CP_UTF8, 0, input_copy.c_str(), clamped_bytes, NULL, 0);
         }
         int target_wchar_idx = live_prompt_len + cursor_wchar_pos;
 
@@ -905,6 +856,68 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         tray_restore_window(hwnd);
         return 0;
     }
+    case WM_APP_UPSERT_LIVE: {
+        LiveUpsertPayload* p = (LiveUpsertPayload*)lParam;
+        if (!p) return 0;
+        bool updated = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mutex);
+            RECT rc; GetClientRect(hwnd, &rc);
+            int cw = (rc.right - rc.left) - 32;
+            int avail = (rc.bottom - rc.top) - (44 + 28 + 8) - 12;
+            if (avail < 0) avail = 0;
+
+            std::vector<DisplayLine> next_live;
+            std::wstringstream wss(p->text);
+            std::wstring seg;
+            int line_idx = 0;
+            while (std::getline(wss, seg, L'\n')) {
+                if (!seg.empty() && seg.back() == L'\r') seg.pop_back();
+                COLORREF lc = (line_idx == 0) ? p->col : COL_OUTPUT;
+                next_live.push_back({std::move(seg), lc, false, true});
+                line_idx++;
+            }
+
+            for (int i = 0; i < (int)g_tabs.size(); ++i) {
+                TabState &t = g_tabs[i];
+                if (t.plugin_owner != p->owner || next_live.empty()) continue;
+
+                size_t cur_live_count = 0;
+                while (cur_live_count < t.raw_lines.size() && t.raw_lines[cur_live_count].is_live_frame) {
+                    cur_live_count++;
+                }
+                bool same = (cur_live_count == next_live.size());
+                if (same) {
+                    for (size_t k = 0; k < next_live.size(); ++k) {
+                        if (t.raw_lines[k].text != next_live[k].text || t.raw_lines[k].color != next_live[k].color) {
+                            same = false;
+                            break;
+                        }
+                    }
+                }
+                if (same) continue;
+
+                std::vector<DisplayLine> rebuilt;
+                rebuilt.reserve(next_live.size() + (t.raw_lines.size() - cur_live_count));
+                for (const auto& dl : next_live) rebuilt.push_back(dl);
+                for (const auto& dl : t.raw_lines) {
+                    if (!dl.is_live_frame) rebuilt.push_back(dl);
+                }
+                t.raw_lines = std::move(rebuilt);
+                rewrap_tab(i, cw);
+                if (t.follow_on_output || !t.user_scrolled) {
+                    int diff = t.content_total_height - avail;
+                    if (diff < 0) diff = 0;
+                    t.content_scroll_target = (float)diff;
+                    t.content_scroll = t.content_scroll_target;
+                }
+                updated = true;
+            }
+        }
+        delete p;
+        if (updated) InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
     case WM_APP_TRAY_CALLBACK: {
         if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) {
             tray_restore_window(hwnd);
@@ -958,7 +971,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     t.content_scroll = t.content_scroll_target;
                     if (t.content_total_height > 0) {
                         RECT rc; GetClientRect(hwnd, &rc);
-                        int tabbar_h = 44 + 28 + tab_status_height(t) + 8 + 12;
+                        int tabbar_h = 44 + 28 + 8 + 12;
                         int ch = (rc.bottom - rc.top) - tabbar_h;
                         float maxc = (t.content_total_height > ch) ? (float)(t.content_total_height - ch + 24) : 0.0f;
                         if (t.content_scroll < 0.0f) t.content_scroll = 0.0f;
@@ -1005,7 +1018,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                         int avail = 0;
                         RECT rc; GetClientRect(g_hwnd, &rc);
                         RECT tabr = rc; tabr.top = 44; tabr.bottom = 44 + 28;
-                        avail = (rc.bottom - rc.top) - (tabr.bottom + tab_status_height(tab) + 8) - 12;
+                        avail = (rc.bottom - rc.top) - (tabr.bottom + 8) - 12;
                         int diff = tab.content_total_height - avail;
                         if (diff < 0) diff = 0;
                         tab.content_scroll_target = (float)diff;
@@ -1109,7 +1122,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 float ratio = (max_y > min_y) ? (float)(drag_y - min_y) / (float)(max_y - min_y) : 0.0f;
                 RECT rc; GetClientRect(hwnd, &rc);
                 RECT tabr = rc; tabr.top = 44; tabr.bottom = 44 + 28;
-                int ch = (rc.bottom - rc.top) - (tabr.bottom + tab_status_height(t) + 8) - 12;
+                int ch = (rc.bottom - rc.top) - (tabr.bottom + 8) - 12;
                 float maxc = 0.0f;
                 if (t.content_total_height > ch) maxc = (float)(t.content_total_height - ch + 24);
                 t.content_scroll_target = ratio * maxc;
@@ -1157,15 +1170,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         hover_tab_update(hwnd, tab_close_hit_test(pt, g_tab_close_rects));
 
         // use modular hover effect for text lines
-        int cur_status_h = 0;
-        {
-            std::lock_guard<std::mutex> lk(g_mutex);
-            if (g_active_tab >= 0 && g_active_tab < (int)g_tabs.size()) {
-                cur_status_h = tab_status_height(g_tabs[g_active_tab]);
-            }
-        }
         RECT content_rc; GetClientRect(hwnd, &content_rc);
-        content_rc.top = 44 + 28 + cur_status_h; // Below header, tabs, and optional status bar
+        content_rc.top = 44 + 28;
         content_rc.left += 16; content_rc.right -= 16; content_rc.bottom -= 8;
         
         if (PtInRect(&content_rc, pt)) {
@@ -1241,7 +1247,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     idx = g_active_tab;
                     TabState &t = g_tabs[idx];
                     t.content_scroll_target -= (float)delta;
-                    int ch = (r.bottom - r.top) - (tabr.bottom + tab_status_height(t) + 8) - 12;
+                    int ch = (r.bottom - r.top) - (tabr.bottom + 8) - 12;
                     float maxc = 0.0f;
                     if (t.content_total_height > ch) {
                         maxc = (float)(t.content_total_height - ch + 24);
@@ -1327,8 +1333,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
         // start text selection
         RECT content_rc; GetClientRect(hwnd, &content_rc);
-        int cur_status_h = (g_active_tab >= 0 && g_active_tab < (int)g_tabs.size()) ? tab_status_height(g_tabs[g_active_tab]) : 0;
-        content_rc.top = 44 + 28 + cur_status_h; content_rc.left += 16; content_rc.right -= 16; content_rc.bottom -= 8;
+        content_rc.top = 44 + 28; content_rc.left += 16; content_rc.right -= 16; content_rc.bottom -= 8;
         if (PtInRect(&content_rc, pt)) {
             HDC hdc = GetDC(hwnd);
             HFONT oldf = (HFONT)SelectObject(hdc, g_mono_font);
@@ -1631,13 +1636,16 @@ extern "C" void main_w_replace_last_line(const char* msg) {
 
 extern "C" void main_w_add_tab(const char* owner) {
     if (!g_hwnd) return;
-    std::wstring w_owner = L"";
-    if (owner) {
-        int n = MultiByteToWideChar(CP_UTF8, 0, owner, -1, NULL, 0);
-        if (n > 1) { w_owner.resize(n - 1); MultiByteToWideChar(CP_UTF8, 0, owner, -1, &w_owner[0], n); }
+    char* dup = owner ? _strdup(owner) : nullptr;
+    if (GetCurrentThreadId() == g_ui_thread_id) {
+        SendMessageW(g_hwnd, WM_APP + 100, 0, (LPARAM)dup);
+        return;
     }
-    // we'll use a hack pass owner in lparam
-    PostMessageW(g_hwnd, WM_APP + 100, 0, (LPARAM)(owner ? _strdup(owner) : nullptr));
+    DWORD_PTR res = 0;
+    // sync tab add before rust stamps tab owner and print banner
+    if (!SendMessageTimeoutW(g_hwnd, WM_APP + 100, 0, (LPARAM)dup, SMTO_ABORTIFHUNG | SMTO_NORMAL, 2000, &res)) {
+        if (dup) free(dup);
+    }
 }
 
 static WORD g_current_color_word = 0;
@@ -1709,27 +1717,22 @@ extern "C" int main_w_get_current_print_tab(void) {
 }
 
 extern "C" void main_w_set_tab_status(const char* owner, const char* status_text) {
-    if (!g_hwnd || !owner) return;
+    if (!g_hwnd || !owner || !status_text) return;
     std::wstring w_status;
-    if (status_text && *status_text) {
+    if (*status_text) {
         int n = MultiByteToWideChar(CP_UTF8, 0, status_text, -1, NULL, 0);
         if (n > 1) {
             w_status.resize(n - 1);
             MultiByteToWideChar(CP_UTF8, 0, status_text, -1, &w_status[0], n);
         }
     }
-    bool changed = false;
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        for (auto& t : g_tabs) {
-            if (t.plugin_owner == owner && t.status_banner != w_status) {
-                t.status_banner = w_status;
-                changed = true;
-            }
-        }
-    }
-    if (changed) {
-        PostMessageW(g_hwnd, WM_APP_INVALIDATE, 0, 0);
+    LiveUpsertPayload* p = new LiveUpsertPayload{
+        owner,
+        (strstr(status_text, "[OFFLINE") != nullptr || strstr(status_text, "OFFLINE") != nullptr) ? COL_CMD : COL_USER,
+        std::move(w_status)
+    };
+    if (!PostMessageW(g_hwnd, WM_APP_UPSERT_LIVE, 0, (LPARAM)p)) {
+        delete p;
     }
 }
 

@@ -16,7 +16,7 @@ use crate::ops::host::{
     print_info, print_error,
     add_tab, set_tab_cwd, set_tab_owner,
     get_current_print_tab, set_prompt_visibility,
-    set_tab_status, print_info_owner
+    set_tab_status
 };
 use crate::ops::net::http_post_json;
 
@@ -660,7 +660,7 @@ fn load_plugin(wasm_path: &Path, manifest: &Manifest, hash: &str) -> Result<(), 
                     let mut buffer = vec![0u8; len as usize];
                     if view.read(ptr as u64, &mut buffer).is_ok() {
                         if let Ok(s) = std::str::from_utf8(&buffer) {
-                             print_info(&format!("[PLUGIN] {}", s));
+                             print_info(s);
                         }
                     }
                 }
@@ -1583,7 +1583,26 @@ fn dispatch_call_plugin_entry(plugin: &mut Plugin) -> bool {
 static PYTB_MONITOR_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-fn pytb_configured_port() -> u16 {
+struct PytbLocalConfig {
+    port: u16,
+    mode: String,
+    sb_on: bool,
+    sb_cats: usize,
+    ssai: bool,
+    spoof: bool,
+    whitelist: usize,
+}
+
+fn pytb_read_config() -> PytbLocalConfig {
+    let mut cfg = PytbLocalConfig {
+        port: 8787,
+        mode: "wire+js".to_string(),
+        sb_on: true,
+        sb_cats: 8,
+        ssai: true,
+        spoof: true,
+        whitelist: 0,
+    };
     let data_dir = if let Ok(custom) = std::env::var("PYTB_DATA_DIR") {
         if !custom.trim().is_empty() {
             PathBuf::from(custom)
@@ -1600,13 +1619,31 @@ fn pytb_configured_port() -> u16 {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
                 if let Some(p) = v.get("proxy_port").and_then(|x| x.as_u64()) {
                     if (1..=65535).contains(&p) {
-                        return p as u16;
+                        cfg.port = p as u16;
                     }
+                }
+                if let Some(m) = v.get("mode").and_then(|x| x.as_str()) {
+                    cfg.mode = m.to_string();
+                }
+                if let Some(b) = v.get("sponsorblock_enabled").and_then(|x| x.as_bool()) {
+                    cfg.sb_on = b;
+                }
+                if let Some(arr) = v.get("sponsorblock_categories").and_then(|x| x.as_array()) {
+                    cfg.sb_cats = arr.len();
+                }
+                if let Some(b) = v.get("sabr_ssai_scrub").and_then(|x| x.as_bool()) {
+                    cfg.ssai = b;
+                }
+                if let Some(b) = v.get("decoy_telemetry_spoof").and_then(|x| x.as_bool()) {
+                    cfg.spoof = b;
+                }
+                if let Some(arr) = v.get("whitelist_channels").and_then(|x| x.as_array()) {
+                    cfg.whitelist = arr.len();
                 }
             }
         }
     }
-    8787
+    cfg
 }
 
 fn poll_pytb_live_json(port: u16) -> Option<serde_json::Value> {
@@ -1615,9 +1652,9 @@ fn poll_pytb_live_json(port: u16) -> Option<serde_json::Value> {
     use std::time::Duration;
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
     let req = format!(
         "GET /live.json HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
         port
@@ -1647,12 +1684,11 @@ fn ensure_pytb_live_monitor() {
         }
         let _reset = ResetFlag;
 
-        let mut last_banner = String::new();
-        let mut prev_ads: Option<u64> = None;
-        let mut prev_sb: Option<u64> = None;
+        let mut last_screen = String::new();
+        let mut tick: u64 = 0;
 
-        // give host_add_tab time to commit new tab before first banner push
-        std::thread::sleep(std::time::Duration::from_millis(120));
+        // brief wait so synchronous host_add_tab + set_tab_owner finishes
+        std::thread::sleep(std::time::Duration::from_millis(80));
 
         loop {
             let loaded = {
@@ -1663,11 +1699,15 @@ fn ensure_pytb_live_monitor() {
                 break;
             }
 
-            let port = pytb_configured_port();
-            if let Some(v) = poll_pytb_live_json(port) {
+            let cfg = pytb_read_config();
+            let screen = if let Some(v) = poll_pytb_live_json(cfg.port) {
                 let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
-                let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("wire+js");
-                let sb_on = v.get("sponsorblock_enabled").and_then(|x| x.as_bool()).unwrap_or(true);
+                let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or(&cfg.mode);
+                let sb_on = v.get("sponsorblock_enabled").and_then(|x| x.as_bool()).unwrap_or(cfg.sb_on);
+                let sb_cats = v.get("sponsorblock_cats").and_then(|x| x.as_u64()).unwrap_or(cfg.sb_cats as u64);
+                let ssai = v.get("sabr_ssai_scrub").and_then(|x| x.as_bool()).unwrap_or(cfg.ssai);
+                let spoof = v.get("decoy_telemetry_spoof").and_then(|x| x.as_bool()).unwrap_or(cfg.spoof);
+                let wl = v.get("whitelist_count").and_then(|x| x.as_u64()).unwrap_or(cfg.whitelist as u64);
                 let reqs = v.get("requests_total").and_then(|x| x.as_u64()).unwrap_or(0);
                 let ads = v.get("ads_stripped").and_then(|x| x.as_u64()).unwrap_or(0);
                 let json_c = v.get("json_rewritten").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -1676,53 +1716,41 @@ fn ensure_pytb_live_monitor() {
                 let sb = v.get("sponsor_skipped").and_then(|x| x.as_u64()).unwrap_or(0);
 
                 let state_tag = if enabled { "ONLINE" } else { "PAUSED" };
-                let banner = format!(
-                    "pYTB-adblock v1.0.0  ● {}  (127.0.0.1:{})  │  Mode: {}  │  SB: {}\nAds Blocked: {}  │  JSON: {}  │  HTML: {}  │  Decoys: {}  │  SB Skips: {}  │  Req: {}",
+                format!(
+                    "pYTB-adblock  [{} 127.0.0.1:{} | {}]\nReq: {}   Ads: {}   SB: {}   JSON: {}   HTML: {}   Decoy: {}\nSB: {} ({})   SSAI: {}   Spoof: {}   Whitelist: {}\n------------------------------------------------------------\nsetup | off | status | doctor | ca | proxy | mode | sb | help",
                     state_tag,
-                    port,
+                    cfg.port,
                     mode,
-                    if sb_on { "ON" } else { "OFF" },
+                    reqs,
                     ads,
+                    sb,
                     json_c,
                     html_c,
                     decoy,
-                    sb,
-                    reqs
-                );
-                if banner != last_banner {
-                    set_tab_status("pYTB-adblock", &banner);
-                    last_banner = banner;
-                }
-
-                if let (Some(pa), Some(ps)) = (prev_ads, prev_sb) {
-                    let da = ads.saturating_sub(pa);
-                    let ds = sb.saturating_sub(ps);
-                    if da > 0 || ds > 0 {
-                        print_info_owner(
-                            "pYTB-adblock",
-                            &format!(
-                                "[LIVE] +{} Ads / +{} SB Skipped  (Total: {} Ads, {} SB, {} Req)",
-                                da, ds, ads, sb, reqs
-                            ),
-                        );
-                    }
-                }
-                prev_ads = Some(ads);
-                prev_sb = Some(sb);
+                    if sb_on { "ON" } else { "OFF" },
+                    sb_cats,
+                    if ssai { "ON" } else { "OFF" },
+                    if spoof { "ON" } else { "OFF" },
+                    wl
+                )
             } else {
-                prev_ads = None;
-                prev_sb = None;
-                let banner = format!(
-                    "pYTB-adblock v1.0.0  ● OFFLINE  (port {})  │  Run 'setup' or 'start' to activate\nTelemetry stream waiting for local proxy daemon...",
-                    port
-                );
-                if banner != last_banner {
-                    set_tab_status("pYTB-adblock", &banner);
-                    last_banner = banner;
-                }
-            }
+                format!(
+                    "pYTB-adblock  [OFFLINE | {}]\nReq: 0   Ads: 0   SB: 0   JSON: 0   HTML: 0   Decoy: 0\nSB: {} ({})   SSAI: {}   Spoof: {}   Whitelist: {}\n------------------------------------------------------------\nsetup | off | status | doctor | ca | proxy | mode | sb | help",
+                    cfg.mode,
+                    if cfg.sb_on { "ON" } else { "OFF" },
+                    cfg.sb_cats,
+                    if cfg.ssai { "ON" } else { "OFF" },
+                    if cfg.spoof { "ON" } else { "OFF" },
+                    cfg.whitelist
+                )
+            };
 
-            std::thread::sleep(std::time::Duration::from_millis(800));
+            if tick < 3 || screen != last_screen {
+                set_tab_status("pYTB-adblock", &screen);
+                last_screen = screen;
+            }
+            tick = tick.saturating_add(1);
+            std::thread::sleep(std::time::Duration::from_millis(500));
         }
     });
 }
@@ -1756,6 +1784,7 @@ pub fn dispatch_plugin_cmd(cmd: &str, args: &str) -> bool {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let start_time = std::time::Instant::now();
             let label = cmd_str.to_uppercase();
+            let is_tab_open = args_str.trim().is_empty() && cmd_str == "pYTB-adblock";
             // set thread-local args for this plugin execution
             CURRENT_ARGS.with(|args| {
                 *args.borrow_mut() = args_str;
@@ -1770,7 +1799,7 @@ pub fn dispatch_plugin_cmd(cmd: &str, args: &str) -> bool {
                 }
             };
 
-            if dispatched {
+            if dispatched && !is_tab_open {
                 let elapsed = start_time.elapsed().as_secs_f32();
                 print_info(&format!("<~> {} responded in {:.1}s.", label, elapsed));
             }

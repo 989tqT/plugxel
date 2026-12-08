@@ -17,6 +17,7 @@
 #include <cairo.h>
 #include <unistd.h>
 #include <iostream>
+#include <sstream>
 #include <vector>
 #include <string>
 #include <mutex>
@@ -1195,9 +1196,61 @@ void main_l_request_close(void) {
     }
 }
 
-void main_l_set_tab_status(const char* owner, const char* status_text) {
-    (void)owner;
-    (void)status_text;
+struct LiveUpsertDataL {
+    std::string owner;
+    ColorRGB color;
+    std::string msg;
+};
+
+static gboolean set_tab_status_idle(gpointer data) {
+    LiveUpsertDataL* d = static_cast<LiveUpsertDataL*>(data);
+    std::lock_guard<std::mutex> lk(g_mutex);
+    std::vector<DisplayLine> next_live;
+    std::istringstream iss(d->msg);
+    std::string seg;
+    int line_idx = 0;
+    while (std::getline(iss, seg, '\n')) {
+        if (!seg.empty() && seg.back() == '\r') seg.pop_back();
+        ColorRGB lc = (line_idx == 0) ? d->color : COL_OUTPUT;
+        next_live.push_back({std::move(seg), lc, false, true});
+        line_idx++;
+    }
+    bool updated = false;
+    for (auto& t : g_tabs) {
+        if (t.plugin_owner != d->owner || next_live.empty()) continue;
+        size_t cur_live_count = 0;
+        while (cur_live_count < t.raw_lines.size() && t.raw_lines[cur_live_count].is_live_frame) {
+            cur_live_count++;
+        }
+        bool same = (cur_live_count == next_live.size());
+        if (same) {
+            for (size_t k = 0; k < next_live.size(); ++k) {
+                if (t.raw_lines[k].text != next_live[k].text) {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        if (same) continue;
+        std::vector<DisplayLine> rebuilt;
+        rebuilt.reserve(next_live.size() + (t.raw_lines.size() - cur_live_count));
+        for (const auto& dl : next_live) rebuilt.push_back(dl);
+        for (const auto& dl : t.raw_lines) {
+            if (!dl.is_live_frame) rebuilt.push_back(dl);
+        }
+        t.raw_lines = std::move(rebuilt);
+        t.wrapped_lines.clear();
+        updated = true;
+    }
+    if (updated && g_drawing_area) gtk_widget_queue_draw(g_drawing_area);
+    delete d;
+    return G_SOURCE_REMOVE;
+}
+
+extern "C" void main_l_set_tab_status(const char* owner, const char* status_text) {
+    if (!g_drawing_area || !owner || !status_text) return;
+    ColorRGB col = (strstr(status_text, "OFFLINE") != nullptr) ? COL_CMD : COL_USER;
+    g_idle_add(set_tab_status_idle, new LiveUpsertDataL{owner, col, status_text});
 }
 
 void main_l_print_info_owner(const char* owner, const char* msg) {

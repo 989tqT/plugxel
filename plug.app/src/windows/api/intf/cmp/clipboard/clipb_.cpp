@@ -7,28 +7,7 @@
 #include <sys/api/windows/cmp/clipboard.h>
 #include <sys/api/windows/cmp/u_prmt.h>
 #include <sys/api/windows/cmp/caret.h>
-
-struct DisplayLine {
-    std::wstring text;
-    COLORREF color;
-    bool is_continuation = false;
-};
-
-struct TabState {
-    std::wstring title;
-    std::vector<DisplayLine> raw_lines;
-    std::vector<DisplayLine> wrapped_lines;
-    std::string input_buffer;
-    float content_scroll;
-    float content_scroll_target;
-    int content_total_height;
-    bool user_scrolled;
-    bool request_scroll_to_bottom;
-    bool follow_on_output;
-    int input_cursor;
-    std::string plugin_owner;
-    std::wstring cwd;
-};
+#include <sys/api/windows/tab_state.hpp>
 
 extern HFONT g_mono_font;
 extern std::vector<TabState> g_tabs;

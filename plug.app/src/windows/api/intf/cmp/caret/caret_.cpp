@@ -1,32 +1,11 @@
 #include <sys/api/windows/cmp/caret.h>
+#include <sys/api/windows/tab_state.hpp>
 #include <atomic>
 #include <windows.h>
 #include <vector>
 #include <string>
 #include <mutex>
 #include <algorithm>
-
-struct DisplayLine {
-    std::wstring text;
-    COLORREF color;
-    bool is_continuation;
-};
-
-struct TabState {
-    std::wstring title;
-    std::vector<DisplayLine> raw_lines;
-    std::vector<DisplayLine> wrapped_lines;
-    std::string input_buffer;
-    float content_scroll;
-    float content_scroll_target;
-    int content_total_height;
-    bool user_scrolled;
-    bool request_scroll_to_bottom;
-    bool follow_on_output;
-    int input_cursor;
-    std::string plugin_owner;
-    std::wstring cwd;
-};
 
 extern std::vector<TabState> g_tabs;
 extern int g_active_tab;
@@ -47,7 +26,7 @@ static LRESULT CALLBACK caret_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         RECT rc; GetClientRect(hwnd, &rc);
         int content_top = 44 + 28;
         int content_left = rc.left + 16;
-        
+
         if (pt_y > content_top) {
             std::lock_guard<std::mutex> lk(g_mutex);
             if (!g_tabs.empty() && g_active_tab >= 0 && g_active_tab < (int)g_tabs.size()) {

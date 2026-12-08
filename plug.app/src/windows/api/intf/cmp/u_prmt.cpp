@@ -2,24 +2,9 @@
 #include <string>
 #include <sys/api/windows/cmp/u_prmt.h>
 #include <sys/api/windows/cmp/u_lbl.h>
+#include <sys/api/windows/tab_state.hpp>
 
 #include <vector>
-
-struct TabState {
-    std::wstring title;
-    std::vector<void*> raw_lines;
-    std::vector<void*> wrapped_lines;
-    std::string input_buffer;
-    float content_scroll;
-    float content_scroll_target;
-    int content_total_height;
-    bool user_scrolled;
-    bool request_scroll_to_bottom;
-    bool follow_on_output;
-    int input_cursor;
-    std::string plugin_owner;
-    std::wstring cwd;
-};
 
 extern std::vector<TabState> g_tabs;
 extern int g_active_tab;

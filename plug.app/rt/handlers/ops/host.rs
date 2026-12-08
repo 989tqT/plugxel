@@ -104,6 +104,7 @@ pub fn set_tab_status(owner: &str, status: &str) {
     }
 }
 
+#[allow(dead_code)]
 pub fn print_info_owner(owner: &str, msg: &str) {
     if let (Ok(c_owner), Ok(c_msg)) = (CString::new(owner), CString::new(msg)) {
         unsafe { ui_print_info_owner(c_owner.as_ptr(), c_msg.as_ptr()); }

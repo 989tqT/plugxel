@@ -6,17 +6,14 @@ mod bridge;
 static mut TAB_INITIALIZED: bool = false;
 
 fn print_banner() {
-    bridge::print_info("pYTB-adblock v1.0.0 :: Wire MITM + Stealth JS + SponsorBlock");
-    bridge::print_info("------------------------------------------------------------");
-    bridge::print_info("  Lifecycle   setup | off | start | stop | restart");
-    bridge::print_info("  Inspect     status | doctor | config | help");
-    bridge::print_info("  Trust/PAC   ca <install|uninstall|status> | proxy <on|off>");
-    bridge::print_info("  Strategy    mode <wire+js|hybrid|userscript|embed>");
-    bridge::print_info("  Filters     sb <on|off|cats c1,c2> | whitelist <add|del> <ch>");
-    bridge::print_info("  Guards      sabr <on|off> | spoof <on|off> | embed <on|off>");
-    bridge::print_info("  BrowserKit  export [dir]");
-    bridge::print_info("------------------------------------------------------------");
-    bridge::print_info("Tip: Live stats update automatically above. Omit '/' here.");
+    bridge::print_info("Commands:");
+    bridge::print_info("  setup | off | start | stop | restart");
+    bridge::print_info("  status | doctor | config | help");
+    bridge::print_info("  ca <install|uninstall|status> | proxy <on|off>");
+    bridge::print_info("  mode <wire+js|hybrid|userscript|embed>");
+    bridge::print_info("  sb <on|off|cats c1,c2> | whitelist <add|del> <ch>");
+    bridge::print_info("  sabr <on|off> | spoof <on|off> | embed <on|off>");
+    bridge::print_info("  export [dir]");
 }
 
 fn dispatch_subcommand(raw: &str) {
@@ -143,9 +140,7 @@ pub extern "C" fn run() {
     if args.is_empty() || !initialized {
         unsafe { TAB_INITIALIZED = true };
         bridge::open_plugin_tab();
-        print_banner();
         if args.is_empty() {
-            bridge::exec_proxy(&["status"]);
             return;
         }
     }

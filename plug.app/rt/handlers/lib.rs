@@ -47,6 +47,15 @@ mod test_mocks {
 
     #[no_mangle]
     pub extern "C" fn main_w_print_info_owner(_owner: *const c_char, _msg: *const c_char) {}
+
+    #[no_mangle]
+    pub extern "C" fn main_w_set_minimize_to_tray(_enabled: i32) {}
+
+    #[no_mangle]
+    pub extern "C" fn main_w_get_minimize_to_tray() -> i32 { 1 }
+
+    #[no_mangle]
+    pub extern "C" fn main_w_tray_action(_action: i32) {}
 }
 
 #[cfg(test)]
@@ -89,5 +98,14 @@ mod test_mocks {
 
     #[no_mangle]
     pub extern "C" fn main_l_print_info_owner(_owner: *const c_char, _msg: *const c_char) {}
+
+    #[no_mangle]
+    pub extern "C" fn main_l_set_minimize_to_tray(_enabled: i32) {}
+
+    #[no_mangle]
+    pub extern "C" fn main_l_get_minimize_to_tray() -> i32 { 1 }
+
+    #[no_mangle]
+    pub extern "C" fn main_l_tray_action(_action: i32) {}
 }
 

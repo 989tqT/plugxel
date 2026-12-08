@@ -51,6 +51,7 @@ def generate_rc():
     
     with open(rc_file, "w", encoding="utf-8") as f:
         f.write('MAINICON ICON "../../plug.res/ast/ico/i-1.ico"\n')
+        f.write('102 ICON "../../plug.res/ast/ico/tray.ico"\n')
         f.write('1 24 "plug.manifest"\n')
     print("[SUCCESS] Created plug_manifest.rc")
 

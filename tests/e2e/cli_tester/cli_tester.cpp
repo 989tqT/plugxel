@@ -27,6 +27,9 @@ extern "C" {
     int main_w_get_current_print_tab() { return 0; }
     void main_w_set_tab_status(const char* owner, const char* status_text) {}
     void main_w_print_info_owner(const char* owner, const char* msg) {}
+    void main_w_set_minimize_to_tray(int enabled) {}
+    int main_w_get_minimize_to_tray() { return 1; }
+    void main_w_tray_action(int action) {}
     void main_w_request_close() { std::cout << "[CLOSE]\n"; }
     
     // linux FFI interface mocks
@@ -41,6 +44,9 @@ extern "C" {
     int main_l_get_current_print_tab() { return 0; }
     void main_l_set_tab_status(const char* owner, const char* status_text) {}
     void main_l_print_info_owner(const char* owner, const char* msg) {}
+    void main_l_set_minimize_to_tray(int enabled) {}
+    int main_l_get_minimize_to_tray() { return 1; }
+    void main_l_tray_action(int action) {}
     void main_l_request_close() { main_w_request_close(); }
 }
 

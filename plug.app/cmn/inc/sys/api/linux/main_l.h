@@ -104,6 +104,9 @@ void main_l_set_tab_cwd(int tab_idx, const char* cwd);
 int main_l_get_current_print_tab(void);
 void main_l_set_tab_status(const char* owner, const char* status_text);
 void main_l_print_info_owner(const char* owner, const char* msg);
+void main_l_set_minimize_to_tray(int enabled);
+int main_l_get_minimize_to_tray(void);
+void main_l_tray_action(int action);
 
 #ifdef __cplusplus
 }

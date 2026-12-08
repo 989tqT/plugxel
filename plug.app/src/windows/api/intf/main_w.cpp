@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <windowsx.h>
+#include <shellapi.h>
 #include <vector>
 #include <string>
 #include <mutex>
@@ -63,6 +64,23 @@ int g_active_tab = 0;
 std::mutex g_mutex;
 static std::atomic_bool g_running_ui{false};
 static std::atomic_bool g_prompt_locked{false};
+static std::atomic_bool g_minimize_to_tray{true};
+static bool g_in_tray = false;
+static HICON g_tray_hicon = NULL;
+static NOTIFYICONDATAW g_tray_nid = {};
+static UINT g_wm_taskbar_created = 0;
+static bool g_min_btn_hover = false;
+
+#define IDI_PLUGXEL_TRAY     102
+#define WM_APP_TRAY_CALLBACK (WM_APP + 30)
+#define WM_APP_TRAY_HIDE     (WM_APP + 31)
+#define WM_APP_TRAY_SHOW     (WM_APP + 32)
+#define IDM_TRAY_OPEN        40001
+#define IDM_TRAY_EXIT        40002
+
+static inline RECT header_min_btn_rect(const RECT& r) {
+    return RECT{r.right - 44, r.top + 8, r.right - 16, r.top + 36};
+}
 DWORD g_ui_thread_id = 0;
 
 static float g_tab_scroll = 0.0f;
@@ -129,6 +147,7 @@ static int g_drag_content_grab_dy = 0;
 #include <sstream>
 
 extern "C" bool g_headless_mode;
+static inline bool is_headless_runtime(void) { return g_headless_mode; }
 static std::thread g_headless_stdin_thread;
 
 static void headless_stdin_worker(void) {
@@ -162,7 +181,80 @@ static void headless_stdin_worker(void) {
         PostMessageW(g_hwnd, WM_APP_REQUEST_CLOSE, 0, 0);
     }
 }
+#else
+static inline bool is_headless_runtime(void) { return false; }
 #endif
+
+static HICON tray_ensure_icon_loaded(HINSTANCE hinst) {
+    if (g_tray_hicon) return g_tray_hicon;
+    int cx = GetSystemMetrics(SM_CXSMICON);
+    int cy = GetSystemMetrics(SM_CYSMICON);
+    g_tray_hicon = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(IDI_PLUGXEL_TRAY), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+    if (!g_tray_hicon) g_tray_hicon = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(101), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+    if (!g_tray_hicon) g_tray_hicon = LoadIconW(NULL, MAKEINTRESOURCEW(32512));
+    return g_tray_hicon;
+}
+
+static bool tray_add_icon(HWND hwnd) {
+    if (!hwnd || is_headless_runtime()) return false;
+    ZeroMemory(&g_tray_nid, sizeof(g_tray_nid));
+    g_tray_nid.cbSize = sizeof(g_tray_nid);
+    g_tray_nid.hWnd = hwnd;
+    g_tray_nid.uID = 1;
+    g_tray_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    g_tray_nid.uCallbackMessage = WM_APP_TRAY_CALLBACK;
+    g_tray_nid.hIcon = tray_ensure_icon_loaded(GetModuleHandleW(NULL));
+    wcscpy_s(g_tray_nid.szTip, L"plugxel");
+    return Shell_NotifyIconW(NIM_ADD, &g_tray_nid) == TRUE;
+}
+
+static void tray_remove_icon(void) {
+    if (g_tray_nid.hWnd) {
+        Shell_NotifyIconW(NIM_DELETE, &g_tray_nid);
+        ZeroMemory(&g_tray_nid, sizeof(g_tray_nid));
+    }
+    g_in_tray = false;
+}
+
+static void tray_hide_window(HWND hwnd) {
+    if (!hwnd || is_headless_runtime()) return;
+    if (tray_add_icon(hwnd)) {
+        g_in_tray = true;
+        ShowWindow(hwnd, SW_HIDE);
+    } else {
+        // fallback when tray registration fail
+        ShowWindow(hwnd, SW_MINIMIZE);
+    }
+}
+
+static void tray_restore_window(HWND hwnd) {
+    if (!hwnd) return;
+    ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOWNORMAL);
+    SetForegroundWindow(hwnd);
+    tray_remove_icon();
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void tray_show_context_menu(HWND hwnd) {
+    POINT pt;
+    GetCursorPos(&pt);
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_OPEN, L"Open plugxel");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_EXIT, L"Exit");
+    SetForegroundWindow(hwnd);
+    UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, NULL);
+    DestroyMenu(menu);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    if (cmd == IDM_TRAY_OPEN) {
+        tray_restore_window(hwnd);
+    } else if (cmd == IDM_TRAY_EXIT) {
+        tray_remove_icon();
+        g_running_ui = false;
+        DestroyWindow(hwnd);
+    }
+}
 
 static void command_worker_thread(void) {
     while (g_cmd_thread_running.load()) {
@@ -402,6 +494,16 @@ static void render(HDC hdc) {
     std::wstring title = L"plugxel";
     RECT tr = hr; tr.left += 12; tr.top += 10;
     DrawTextW(hdc, title.c_str(), (int)title.size(), &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    RECT min_rc = header_min_btn_rect(r);
+    draw_rounded_rect(hdc, min_rc, 5, g_min_btn_hover ? RGB(48, 48, 48) : RGB(28, 28, 28));
+    HPEN min_pen = CreatePen(PS_SOLID, 2, g_min_btn_hover ? RGB(235, 235, 235) : RGB(165, 165, 165));
+    HPEN old_pen = (HPEN)SelectObject(hdc, min_pen);
+    int mid_y = (min_rc.top + min_rc.bottom) / 2 + 2;
+    MoveToEx(hdc, min_rc.left + 8, mid_y, NULL);
+    LineTo(hdc, min_rc.right - 8, mid_y);
+    SelectObject(hdc, old_pen);
+    DeleteObject(min_pen);
 
     RECT tabr = r; tabr.top = hr.bottom; tabr.bottom = hr.bottom + 28;
 
@@ -790,8 +892,25 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
     }
     case WM_APP_REQUEST_CLOSE: {
+        tray_remove_icon();
         g_running_ui = false;
         DestroyWindow(hwnd);
+        return 0;
+    }
+    case WM_APP_TRAY_HIDE: {
+        tray_hide_window(hwnd);
+        return 0;
+    }
+    case WM_APP_TRAY_SHOW: {
+        tray_restore_window(hwnd);
+        return 0;
+    }
+    case WM_APP_TRAY_CALLBACK: {
+        if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) {
+            tray_restore_window(hwnd);
+        } else if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
+            tray_show_context_menu(hwnd);
+        }
         return 0;
     }
     case WM_NCHITTEST: {
@@ -799,6 +918,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         ScreenToClient(hwnd, &pt);
         RECT r; GetClientRect(hwnd, &r);
         RECT hr = r; hr.bottom = hr.top + 44;
+        RECT min_rc = header_min_btn_rect(r);
+        if (PtInRect(&min_rc, pt)) return HTCLIENT;
         int btnx_add_tab = r.right - 120;
         RECT add_tab_control_rect = {btnx_add_tab, hr.top+8, btnx_add_tab+28, hr.top+36};
         if (PtInRect(&add_tab_control_rect, pt)) return HTCLIENT;
@@ -819,6 +940,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return HTCLIENT;
         break; }
     case WM_CREATE:
+        g_wm_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
         caret_init(hwnd);
         clipboard_init(hwnd);
         SetTimer(hwnd, g_scroll_timer, 16, NULL);
@@ -1024,6 +1146,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             InvalidateRect(hwnd, NULL, FALSE);
             break;
         }
+        RECT min_rc_hover; GetClientRect(hwnd, &min_rc_hover);
+        min_rc_hover = header_min_btn_rect(min_rc_hover);
+        bool next_min_hover = PtInRect(&min_rc_hover, pt) == TRUE;
+        if (next_min_hover != g_min_btn_hover) {
+            g_min_btn_hover = next_min_hover;
+            InvalidateRect(hwnd, &min_rc_hover, FALSE);
+        }
+
         hover_tab_update(hwnd, tab_close_hit_test(pt, g_tab_close_rects));
 
         // use modular hover effect for text lines
@@ -1085,6 +1215,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     }
     case WM_MOUSELEAVE: {
         g_mouse_tracked = false;
+        if (g_min_btn_hover) {
+            g_min_btn_hover = false;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
         hover_reset(hwnd); 
         break; }
     case WM_MOUSEWHEEL: {
@@ -1135,6 +1269,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_LBUTTONDOWN: {
         POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         RECT r; GetClientRect(hwnd, &r);
+        RECT min_rc = header_min_btn_rect(r);
+        if (PtInRect(&min_rc, pt)) {
+            if (g_minimize_to_tray.load()) {
+                tray_hide_window(hwnd);
+            } else {
+                ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            return 0;
+        }
         if (g_content_scroll_thumb_visible && PtInRect(&g_content_scroll_thumb_rect, pt)) {
             g_drag_content_scrollbar = true;
             g_drag_content_grab_dy = pt.y - g_content_scroll_thumb_rect.top;
@@ -1223,7 +1366,20 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         }
         break;
+    case WM_SYSCOMMAND: {
+        if ((wParam & 0xFFF0) == SC_MINIMIZE && g_minimize_to_tray.load() && !is_headless_runtime()) {
+            tray_hide_window(hwnd);
+            return 0;
+        }
+        return DefWindowProc(hwnd, msg, wParam, lParam);
+    }
     case WM_SIZE: {
+        if (wParam == SIZE_MINIMIZED) {
+            if (g_minimize_to_tray.load() && !is_headless_runtime() && !g_in_tray) {
+                tray_hide_window(hwnd);
+            }
+            return 0;
+        }
         RECT rc; GetClientRect(hwnd, &rc);
         int ww = rc.right - rc.left; int wh = rc.bottom - rc.top;
         if (!IsZoomed(hwnd)) {
@@ -1243,15 +1399,25 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         EndPaint(hwnd, &ps);
         break; }
     case WM_CLOSE:
+        tray_remove_icon();
         g_running_ui = false;
         DestroyWindow(hwnd);
         break;
     case WM_DESTROY:
+        tray_remove_icon();
+        if (g_tray_hicon) {
+            DestroyIcon(g_tray_hicon);
+            g_tray_hicon = NULL;
+        }
         caret_cleanup();
         PostQuitMessage(0);
         break;
 
     default:
+        if (g_wm_taskbar_created != 0 && msg == g_wm_taskbar_created && g_in_tray) {
+            tray_add_icon(hwnd);
+            return 0;
+        }
         return DefWindowProc(hwnd, msg, wParam, lParam);
     }
     return 0;
@@ -1276,7 +1442,7 @@ extern "C" int main_w_init(void) {
     int center_x = (screen_width - window_width) / 2;
     int center_y = (screen_height - window_height) / 2;
     
-    DWORD style = WS_POPUP | WS_VISIBLE;
+    DWORD style = WS_POPUP | WS_VISIBLE | WS_MINIMIZEBOX | WS_SYSMENU;
 #if defined(PLUGXEL_ENABLE_HEADLESS_MODE) || defined(PLUG_ENABLE_HEADLESS_MODE)
     if (g_headless_mode) {
         style = WS_POPUP;
@@ -1326,6 +1492,8 @@ extern "C" int main_w_init(void) {
 }
 
 extern "C" void main_w_cleanup(void) {
+    tray_remove_icon();
+    if (g_tray_hicon) { DestroyIcon(g_tray_hicon); g_tray_hicon = NULL; }
     if (g_hwnd) DestroyWindow(g_hwnd);
     if (g_mono_font) { DeleteObject(g_mono_font); g_mono_font = NULL; }
     g_tabs.clear();
@@ -1586,6 +1754,23 @@ extern "C" void main_w_print_info_owner(const char* owner, const char* msg) {
         memcpy(buf + sizeof(int), &col, sizeof(COLORREF));
         memcpy(buf + sizeof(int) + sizeof(COLORREF), msg, msg_len);
         PostMessageW(g_hwnd, WM_APP_PRINT_TAB, 0, (LPARAM)buf);
+    }
+}
+
+extern "C" void main_w_set_minimize_to_tray(int enabled) {
+    g_minimize_to_tray.store(enabled != 0);
+}
+
+extern "C" int main_w_get_minimize_to_tray(void) {
+    return g_minimize_to_tray.load() ? 1 : 0;
+}
+
+extern "C" void main_w_tray_action(int action) {
+    if (!g_hwnd || is_headless_runtime()) return;
+    if (action == 0) {
+        PostMessageW(g_hwnd, WM_APP_TRAY_HIDE, 0, 0);
+    } else {
+        PostMessageW(g_hwnd, WM_APP_TRAY_SHOW, 0, 0);
     }
 }
 

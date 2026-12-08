@@ -21,6 +21,7 @@ The framework splits operations into two layers connected via C FFI:
 - `main_*_add_tab(name)`: Spawns a new tab context. Note that the WASM FFI layer exposes a platform-neutral import named `host_add_tab` which the host runtime routes to these platform-specific functions.
 - `main_*_set_prompt_visibility(visible)`: Controls standard input prompt fields.
 - `main_*_get_tab_owner(idx, buf, max_len)` / `main_*_set_tab_owner(idx, name)`: Syncs tab ownership state. The `get` function writes the owner string into `buf` up to `max_len` to ensure buffer safety and avoid ABI crashes.
+- `main_*_set_minimize_to_tray(enabled)` / `main_*_get_minimize_to_tray()` / `main_*_tray_action(action)`: Controls and triggers native minimize-to-tray (`Shell_NotifyIconW` on Windows; GLib `GDBus` `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` on Linux GTK4).
 
 ---
 

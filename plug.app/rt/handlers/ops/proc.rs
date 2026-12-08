@@ -9,6 +9,9 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 pub extern "C" fn c_init() -> i32 {
     INIT.call_once(|| {
         RUNNING.store(true, Ordering::SeqCst);
+
+        let tray_enabled = crate::ops::cmds::c_tray::load_persisted_tray_setting();
+        crate::ops::host::set_minimize_to_tray(tray_enabled);
         
         if let Some(sys_path) = crate::ops::utils::get_plugins_dir() {
             if let Some(path_str) = sys_path.to_str() {
@@ -69,6 +72,7 @@ pub extern "C" fn c_parse(input: *mut i8) -> i32 {
         "/?"  => { return crate::ops::cmds::c_q::c_q(c_args.as_ptr() as *const i8); }
         "/e"  => { return crate::ops::cmds::c_e::c_e(c_args.as_ptr() as *const i8); }
         "/tab" => { return crate::ops::cmds::c_nt::c_nt(c_args.as_ptr() as *const i8); }
+        "/tray" => { return crate::ops::cmds::c_tray::c_tray(c_args.as_ptr() as *const i8); }
         "/plug*" => { return crate::ops::cmds::c_plug::check::c_check(c_args.as_ptr() as *const i8); }
         "/plug-" => { return crate::ops::cmds::c_plug::del::c_del(c_args.as_ptr() as *const i8); }
         "/plug" => { return crate::ops::cmds::c_plug::c_plug(c_args.as_ptr() as *const i8); }

@@ -14,6 +14,9 @@ extern "C" {
     #[link_name = "main_w_get_current_print_tab"] fn ui_get_current_print_tab() -> i32;
     #[link_name = "main_w_set_tab_status"] fn ui_set_tab_status(owner: *const i8, status_text: *const i8);
     #[link_name = "main_w_print_info_owner"] fn ui_print_info_owner(owner: *const i8, msg: *const i8);
+    #[link_name = "main_w_set_minimize_to_tray"] fn ui_set_minimize_to_tray(enabled: i32);
+    #[link_name = "main_w_get_minimize_to_tray"] fn ui_get_minimize_to_tray() -> i32;
+    #[link_name = "main_w_tray_action"] fn ui_tray_action(action: i32);
 }
 
 #[cfg(not(windows))]
@@ -30,6 +33,9 @@ extern "C" {
     #[link_name = "main_l_get_current_print_tab"] fn ui_get_current_print_tab() -> i32;
     #[link_name = "main_l_set_tab_status"] fn ui_set_tab_status(owner: *const i8, status_text: *const i8);
     #[link_name = "main_l_print_info_owner"] fn ui_print_info_owner(owner: *const i8, msg: *const i8);
+    #[link_name = "main_l_set_minimize_to_tray"] fn ui_set_minimize_to_tray(enabled: i32);
+    #[link_name = "main_l_get_minimize_to_tray"] fn ui_get_minimize_to_tray() -> i32;
+    #[link_name = "main_l_tray_action"] fn ui_tray_action(action: i32);
 }
 
 pub fn set_prompt_visibility(visible: bool) {
@@ -102,4 +108,20 @@ pub fn print_info_owner(owner: &str, msg: &str) {
     if let (Ok(c_owner), Ok(c_msg)) = (CString::new(owner), CString::new(msg)) {
         unsafe { ui_print_info_owner(c_owner.as_ptr(), c_msg.as_ptr()); }
     }
+}
+
+pub fn set_minimize_to_tray(enabled: bool) {
+    unsafe { ui_set_minimize_to_tray(if enabled { 1 } else { 0 }); }
+}
+
+pub fn get_minimize_to_tray() -> bool {
+    unsafe { ui_get_minimize_to_tray() != 0 }
+}
+
+pub fn hide_to_tray() {
+    unsafe { ui_tray_action(1); }
+}
+
+pub fn show_from_tray() {
+    unsafe { ui_tray_action(2); }
 }

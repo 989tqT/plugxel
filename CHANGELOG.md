@@ -2,25 +2,39 @@
 
 ---
 
-## [Unreleased]
+## [Unreleased] - 2026-12-08
 
 ### Added
 
-- Added a multi-plugin suite framework (`[suites.<name>]` and optional `suite` manifest field in `plugin.toml` / `pluglists.json`), wired through `plugin_mgr.rs` (`SuiteMetadata`, `TRUSTED_PLUGIN_HASHES` multi-entry trust validation, sibling & `.plugxel/bin/` resolution in `resolve_binary_path`) and `c_plug/check/mod.rs` (`CloudSuite`, suite-tagged registry output, and `test_deserialize_registry_with_suite_group`).
-- Added the `pYTB` YouTube plugin suite (`plug.app/rt/src_plugins/pYTB/`) and the official `pYTB-adblock` (`v1.0.0`) WASM control-plane plugin (`pYTB-adblock.rs`, `.mod_.rs`), opening a dedicated `pYTB-adblock`-owned Plugxel tab via `/pYTB-adblock`, recording scoped WASI breadcrumbs (`/data/pYTB_adblock_last_cmd.log`), and delegating engine commands to the native companion `proxy` binary via `host_exec`.
-- Added the standalone Rust HTTPS/PAC MITM companion daemon `proxy` (`v1.0.0`) under `plug.app/rt/src_plugins/pYTB/proxy/` with ECDSA P-256 local Root CA management, HTTP/3 `Alt-Svc` stripping, pre-parse HTML/JSON ad sanitization, CSP-nonce-aware stealth `MAIN` scriptlets, SABR/SSAI scrubbing, SponsorBlock SHA-256 k-anonymity lookup, SSRF-guarded `CONNECT` tunneling, PAC proxy toggles, and standalone `.user.js` + MV3 WebExtension export.
-- Updated `tests/build_utils.py` (`--crate-name` hyphen sanitization and `-A non_snake_case` for WASM cdylib plugins) and Windows/Linux `plug.cross/*/scripts/builder.py` orchestrators to prune hidden/`target`/`proxy`/`build`/`Cargo.toml` subtrees from standalone WASM scans, build/stage `proxy` binaries, export `plugins/pYTB-adblock` browser kits, emit extensionless `plugins/pYTB-adblock/pYTB-adblock` for `/plug` downloads, and write TOML-formatted `.integrity` + trust hash artifacts.
-- Added [docs/plugins/catalog/pYTB-adblock.md](docs/plugins/catalog/pYTB-adblock.md) and updated [docs/plugins/README.md](docs/plugins/README.md) with the `pYTB` / `pYTB-adblock` catalog index entry.
+- **Minimize-to-Tray (Windows & Linux) & Brand Tray Icon (`plug.app/src/*/api/intf/main_*.cpp`, `plug.res/ast/ico/`):**
+  - Windows (`main_w.cpp`): added a top-right custom header minimize button (`—`), `WS_MINIMIZEBOX | WS_SYSMENU` support, `WM_SYSCOMMAND (SC_MINIMIZE)` / `WM_SIZE (SIZE_MINIMIZED)` interception, `Shell_NotifyIconW` (`NOTIFYICONDATAW`, `TaskbarCreated` re-registration) using the embedded Plugxel brand icon (`IDI_PLUGXEL_TRAY = 102`, `plug.res/ast/ico/tray.ico`), left-click/double-click restore, and right-click context menu (`Open plugxel`, `Exit`), guarded in headless mode.
+  - Linux GTK4 (`main_l.cpp`): implemented dependency-free native `GDBus` `org.kde.StatusNotifierItem` (`/StatusNotifierItem`) + `com.canonical.dbusmenu` (`/MenuBar`) integration (`<gio/gio.h>`) with embedded 32x32 ARGB32 brand `IconPixmap` (`plug.app/cmn/inc/sys/tray_icon_data.h`), `g_application_hold`/`g_application_release` lifecycle management while hidden, `GdkToplevel` `GDK_TOPLEVEL_STATE_MINIMIZED` observer, and left-click restore / tray menu (`Open plugxel`, `Exit`) for X11 & Wayland.
+- **Console `/tray` Command (`plug.app/rt/handlers/ops/cmds/c_tray/`, `host.rs`, `proc.rs`):**
+  - Added `/tray [on|off|hide|show|status]` to enable/disable minimize-to-tray (persisted to `.plugxel/tray.cfg` and loaded at startup in `c_init`), hide/restore the active window via FFI (`main_*_set_minimize_to_tray`, `main_*_get_minimize_to_tray`, `main_*_tray_action`), and documented it in `/?` help and `README.md`.
+- **In-Tab Live Telemetry Header (`main_w.cpp`, `plugin_mgr.rs`, `proxy`):**
+  - Added per-tab `status_banner` HUD (`main_w_set_tab_status` / `main_w_print_info_owner`) and background `host_exec` polling (`live.json` in `proxy` + `pYTB-adblock`) for real-time request/ad-block counters and recent scrubbed activity strictly inside plugin-owned tabs (replacing the previous webpage DOM badge overlay).
+- **Plugin Suite Framework & `pYTB` Suite (`plugin_mgr.rs`, `c_plug/check/mod.rs`, `plug.app/rt/src_plugins/pYTB/`):**
+  - Added multi-plugin suite support (`[suites.<name>]` / optional `suite` manifest field in `plugin.toml` and `pluglists.json`) with sibling & `.plugxel/bin/` binary resolution in `resolve_binary_path`.
+  - Added the `pYTB-adblock` (`v1.0.0`) WASM control-plane plugin (`pYTB-adblock.rs`, `.mod_.rs`) and native companion `proxy` HTTPS/PAC MITM daemon (ECDSA P-256 Root CA, `Alt-Svc` HTTP/3 strip, pre-parse HTML/JSON ad sanitization, CSP-nonce stealth scriptlet, SABR/SSAI scrubbing, SponsorBlock SHA-256 k-anonymity lookup, SSRF-guarded `CONNECT` tunnel, PAC toggle, and `.user.js` + MV3 extension kit export).
+- **Build & Documentation Tooling (`tests/build_utils.py`, `plug.cross/*/scripts/builder.py`, `docs/`):**
+  - Updated WASM & builder scripts to embed `102 ICON` (`tray.ico`) in `plug_manifest.rc`, build companion `proxy` binaries, export `plugins/pYTB-adblock` kits + extensionless WASM, and emit TOML `.integrity` + trust hashes.
+  - Added [docs/plugins/catalog/pYTB-adblock.md](docs/plugins/catalog/pYTB-adblock.md) and updated [docs/plugins/README.md](docs/plugins/README.md).
+
+### Changed
+
+- Redesigned `pYTB-adblock` / proxy startup and CLI banners (`pYTB-adblock.rs`, `proxy/src/main.rs`) with compact boxed hierarchy, clearer `setup` / `off` / `status` actions, and zero raw control characters on headless pipes.
 
 ### Security
 
-- Rotated `REGISTRY_PUBKEY` in `plug.app/rt/handlers/ops/cmds/c_plug/check/mod.rs` and re-signed LF-normalized `pluglists.json` (`pluglists.json.minisig`).
+- Rotated `REGISTRY_PUBKEY` in `plug.app/rt/handlers/ops/cmds/c_plug/check/mod.rs` and LF-normalized `pluglists.json` (`pluglists.json.minisig` requires updated signature with active secret key).
+- Stopped inheriting plugxel stdout/stderr handles into detached companion `proxy` processes (`CreateProcessW` `bInheritHandles = 0` on Windows) and added `LocalMachine\Root` CA trust fallback when `certutil -user` cannot install non-interactively.
 
 ### Fixed
 
-- Cleared stale `%TEMP%\pluglists.json` and `%TEMP%\pluglists.json.minisig` caches before and after `/plug*` checks in `c_plug/check/mod.rs`, and copied sibling `.json.minisig` files during offline local fallback.
-- Eliminated remaining compiler warnings across WASM builds (`tests/build_utils.py`) and companion `proxy` (`src/ca.rs`, `src/main.rs`, `src/mitm.rs`, `src/http.rs` via `ca::ensure_crypto_provider()`, `#[cfg(test)]` gating, and dead-code/unused-import cleanup).
-- Unignored `plugins/pYTB-adblock/pYTB-adblock` in `.gitignore`, removed a stray NUL (`\x00`) byte in `.gitignore`, and ignored companion plugin Cargo `target/` and `.build_data/` directories under `plug.app/rt/src_plugins/`.
+- Fixed UI prompt lockup after running `setup` / plugin commands (`PromptUnlockGuard` RAII unlock across panics/early-returns + scoped `std::thread::scope` join for live telemetry reader in `plugin_mgr.rs`).
+- Cleared stale `%TEMP%\pluglists.json` and `%TEMP%\pluglists.json.minisig` caches before and after `/plug*` checks in `c_plug/check/mod.rs`, and copied sibling `.json.minisig` files during offline fallback.
+- Eliminated remaining compiler warnings across WASM plugins (`tests/build_utils.py`), companion `proxy` (`src/ca.rs`, `src/main.rs`, `src/mitm.rs`, `src/http.rs`), and Windows/Linux host builds.
+- Unignored `plugins/pYTB-adblock/pYTB-adblock` in `.gitignore`, removed a stray NUL (`\x00`) byte in `.gitignore`, and ignored companion Cargo `target/` and `.build_data/` directories under `plug.app/rt/src_plugins/`.
 - Fixed case-sensitive 404 link in `README.md` (`docs/PLUGINS/README.md` -> `docs/plugins/README.md`) and typo in `docs/BUILD.md` (`plugxelxel` -> `plugxel`).
 
 ---

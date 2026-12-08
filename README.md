@@ -55,6 +55,7 @@ cd plug.cross/linux && ./make.sh
 | `/?` | None | Displays help details. |
 | `/a` | None | Displays system environment and memory statistics. |
 | `/tab` | None | Spawns a new workspace tab. |
+| `/tray` | `[on\|off\|hide\|show\|status]` | Configures or triggers minimize-to-tray (persisted to `.plugxel/tray.cfg`). |
 | `/plug*` | None | Lists available online registry plugins and hashes. |
 | `/plug` | `[hash]` | Downloads and initializes a plugin. |
 | `/plug-` | `[hash]` | Unloads the specified plugin. |

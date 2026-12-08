@@ -10,9 +10,12 @@
 
 #include <sys/c.h> // For c_parse
 #include <sys/sys_info.h> // For sys_info
+#include <sys/tray_icon_data.h>
 
 #include <gtk/gtk.h>
+#include <gio/gio.h>
 #include <cairo.h>
+#include <unistd.h>
 #include <iostream>
 #include <vector>
 #include <string>
@@ -51,6 +54,375 @@ struct CmdItem { int tab; std::string cmd; };
 static std::queue<CmdItem> g_cmd_queue;
 static std::atomic_bool g_cmd_thread_running{false};
 static std::thread g_headless_stdin_thread;
+static std::atomic_bool g_minimize_to_tray{true};
+static bool g_in_tray = false;
+static bool g_tray_app_held = false;
+static GDBusConnection* g_sni_conn = NULL;
+static GDBusNodeInfo* g_sni_node_info = NULL;
+static GDBusNodeInfo* g_menu_node_info = NULL;
+static guint g_sni_reg_id = 0;
+static guint g_menu_reg_id = 0;
+static guint g_sni_owner_id = 0;
+static guint g_sni_watcher_id = 0;
+static std::string g_sni_bus_name;
+
+static const gchar g_sni_xml[] =
+    "<node>"
+    "  <interface name='org.kde.StatusNotifierItem'>"
+    "    <method name='ContextMenu'><arg name='x' type='i' direction='in'/><arg name='y' type='i' direction='in'/></method>"
+    "    <method name='Activate'><arg name='x' type='i' direction='in'/><arg name='y' type='i' direction='in'/></method>"
+    "    <method name='SecondaryActivate'><arg name='x' type='i' direction='in'/><arg name='y' type='i' direction='in'/></method>"
+    "    <method name='Scroll'><arg name='delta' type='i' direction='in'/><arg name='orientation' type='s' direction='in'/></method>"
+    "    <signal name='NewTitle'/>"
+    "    <signal name='NewIcon'/>"
+    "    <signal name='NewStatus'><arg name='status' type='s'/></signal>"
+    "    <property name='Category' type='s' access='read'/>"
+    "    <property name='Id' type='s' access='read'/>"
+    "    <property name='Title' type='s' access='read'/>"
+    "    <property name='Status' type='s' access='read'/>"
+    "    <property name='IconName' type='s' access='read'/>"
+    "    <property name='IconPixmap' type='a(iiay)' access='read'/>"
+    "    <property name='AttentionIconName' type='s' access='read'/>"
+    "    <property name='OverlayIconName' type='s' access='read'/>"
+    "    <property name='Menu' type='o' access='read'/>"
+    "    <property name='ItemIsMenu' type='b' access='read'/>"
+    "    <property name='ToolTip' type='(sa(iiay)ss)' access='read'/>"
+    "  </interface>"
+    "</node>";
+
+static const gchar g_dbusmenu_xml[] =
+    "<node>"
+    "  <interface name='com.canonical.dbusmenu'>"
+    "    <method name='GetLayout'>"
+    "      <arg name='parentId' type='i' direction='in'/>"
+    "      <arg name='recursionDepth' type='i' direction='in'/>"
+    "      <arg name='propertyNames' type='as' direction='in'/>"
+    "      <arg name='revision' type='u' direction='out'/>"
+    "      <arg name='layout' type='(ia{sv}av)' direction='out'/>"
+    "    </method>"
+    "    <method name='GetGroupProperties'>"
+    "      <arg name='ids' type='ai' direction='in'/>"
+    "      <arg name='propertyNames' type='as' direction='in'/>"
+    "      <arg name='properties' type='a(ia{sv})' direction='out'/>"
+    "    </method>"
+    "    <method name='GetProperty'>"
+    "      <arg name='id' type='i' direction='in'/>"
+    "      <arg name='name' type='s' direction='in'/>"
+    "      <arg name='value' type='v' direction='out'/>"
+    "    </method>"
+    "    <method name='Event'>"
+    "      <arg name='id' type='i' direction='in'/>"
+    "      <arg name='eventId' type='s' direction='in'/>"
+    "      <arg name='data' type='v' direction='in'/>"
+    "      <arg name='timestamp' type='u' direction='in'/>"
+    "    </method>"
+    "    <method name='AboutToShow'>"
+    "      <arg name='id' type='i' direction='in'/>"
+    "      <arg name='needUpdate' type='b' direction='out'/>"
+    "    </method>"
+    "    <property name='Version' type='u' access='read'/>"
+    "    <property name='TextDirection' type='s' access='read'/>"
+    "    <property name='Status' type='s' access='read'/>"
+    "  </interface>"
+    "</node>";
+
+static void sni_tray_hide(void);
+static void tray_restore_window(void);
+
+static GVariant* sni_build_icon_pixmap(void) {
+    GVariantBuilder b;
+    g_variant_builder_init(&b, G_VARIANT_TYPE("a(iiay)"));
+    GVariant* bytes = g_variant_new_fixed_array(
+        G_VARIANT_TYPE_BYTE,
+        PLUGXEL_TRAY_ICON_ARGB,
+        sizeof(PLUGXEL_TRAY_ICON_ARGB),
+        1
+    );
+    g_variant_builder_add(&b, "(ii@ay)", (gint32)PLUGXEL_TRAY_ICON_W, (gint32)PLUGXEL_TRAY_ICON_H, bytes);
+    return g_variant_builder_end(&b);
+}
+
+static GVariant* menu_build_item_props(gint32 id) {
+    GVariantBuilder props;
+    g_variant_builder_init(&props, G_VARIANT_TYPE("a{sv}"));
+    if (id == 0) {
+        g_variant_builder_add(&props, "{sv}", "children-display", g_variant_new_string("submenu"));
+    } else if (id == 1) {
+        g_variant_builder_add(&props, "{sv}", "label", g_variant_new_string("Open plugxel"));
+        g_variant_builder_add(&props, "{sv}", "enabled", g_variant_new_boolean(TRUE));
+        g_variant_builder_add(&props, "{sv}", "visible", g_variant_new_boolean(TRUE));
+    } else if (id == 2) {
+        g_variant_builder_add(&props, "{sv}", "type", g_variant_new_string("separator"));
+        g_variant_builder_add(&props, "{sv}", "visible", g_variant_new_boolean(TRUE));
+    } else if (id == 3) {
+        g_variant_builder_add(&props, "{sv}", "label", g_variant_new_string("Exit"));
+        g_variant_builder_add(&props, "{sv}", "enabled", g_variant_new_boolean(TRUE));
+        g_variant_builder_add(&props, "{sv}", "visible", g_variant_new_boolean(TRUE));
+    }
+    return g_variant_builder_end(&props);
+}
+
+static GVariant* menu_build_layout_node(gint32 id, gint32 depth) {
+    GVariantBuilder children;
+    g_variant_builder_init(&children, G_VARIANT_TYPE("av"));
+    if (id == 0 && depth != 0) {
+        gint32 sub_depth = (depth > 0) ? (depth - 1) : -1;
+        g_variant_builder_add(&children, "v", menu_build_layout_node(1, sub_depth));
+        g_variant_builder_add(&children, "v", menu_build_layout_node(2, sub_depth));
+        g_variant_builder_add(&children, "v", menu_build_layout_node(3, sub_depth));
+    }
+    return g_variant_new("(i@a{sv}@av)", id, menu_build_item_props(id), g_variant_builder_end(&children));
+}
+
+static void on_sni_method_call(
+    GDBusConnection*, const gchar*, const gchar*, const gchar*,
+    const gchar* method_name, GVariant*, GDBusMethodInvocation* invocation, gpointer) {
+    if (g_strcmp0(method_name, "Activate") == 0 || g_strcmp0(method_name, "SecondaryActivate") == 0) {
+        tray_restore_window();
+    }
+    g_dbus_method_invocation_return_value(invocation, NULL);
+}
+
+static GVariant* on_sni_get_property(
+    GDBusConnection*, const gchar*, const gchar*, const gchar*,
+    const gchar* prop_name, GError**, gpointer) {
+    if (g_strcmp0(prop_name, "Category") == 0) return g_variant_new_string("ApplicationStatus");
+    if (g_strcmp0(prop_name, "Id") == 0) return g_variant_new_string("plugxel");
+    if (g_strcmp0(prop_name, "Title") == 0) return g_variant_new_string("plugxel");
+    if (g_strcmp0(prop_name, "Status") == 0) return g_variant_new_string("Active");
+    if (g_strcmp0(prop_name, "IconName") == 0) return g_variant_new_string("");
+    if (g_strcmp0(prop_name, "IconPixmap") == 0) return sni_build_icon_pixmap();
+    if (g_strcmp0(prop_name, "AttentionIconName") == 0) return g_variant_new_string("");
+    if (g_strcmp0(prop_name, "OverlayIconName") == 0) return g_variant_new_string("");
+    if (g_strcmp0(prop_name, "Menu") == 0) return g_variant_new_object_path("/MenuBar");
+    if (g_strcmp0(prop_name, "ItemIsMenu") == 0) return g_variant_new_boolean(FALSE);
+    if (g_strcmp0(prop_name, "ToolTip") == 0) {
+        GVariantBuilder empty_pix;
+        g_variant_builder_init(&empty_pix, G_VARIANT_TYPE("a(iiay)"));
+        return g_variant_new("(s@a(iiay)ss)", "", g_variant_builder_end(&empty_pix), "plugxel", "");
+    }
+    return NULL;
+}
+
+static void on_menu_method_call(
+    GDBusConnection*, const gchar*, const gchar*, const gchar*,
+    const gchar* method_name, GVariant* params, GDBusMethodInvocation* invocation, gpointer) {
+    if (g_strcmp0(method_name, "GetLayout") == 0) {
+        gint32 parent_id = 0;
+        gint32 depth = -1;
+        g_variant_get(params, "(ii^as)", &parent_id, &depth, NULL);
+        GVariant* layout = menu_build_layout_node(parent_id, depth);
+        g_dbus_method_invocation_return_value(invocation, g_variant_new("(u@(ia{sv}av))", (guint32)1, layout));
+        return;
+    }
+    if (g_strcmp0(method_name, "GetGroupProperties") == 0) {
+        GVariantIter* iter = NULL;
+        g_variant_get(params, "(ai^as)", &iter, NULL);
+        GVariantBuilder arr;
+        g_variant_builder_init(&arr, G_VARIANT_TYPE("a(ia{sv})"));
+        gint32 id = 0;
+        while (iter && g_variant_iter_next(iter, "i", &id)) {
+            g_variant_builder_add(&arr, "(i@a{sv})", id, menu_build_item_props(id));
+        }
+        if (iter) g_variant_iter_free(iter);
+        g_dbus_method_invocation_return_value(invocation, g_variant_new("(@a(ia{sv}))", g_variant_builder_end(&arr)));
+        return;
+    }
+    if (g_strcmp0(method_name, "GetProperty") == 0) {
+        gint32 id = 0;
+        const gchar* name = NULL;
+        g_variant_get(params, "(i&s)", &id, &name);
+        GVariant* val = NULL;
+        if (g_strcmp0(name, "label") == 0) {
+            val = g_variant_new_string(id == 1 ? "Open plugxel" : (id == 3 ? "Exit" : ""));
+        } else if (g_strcmp0(name, "type") == 0 && id == 2) {
+            val = g_variant_new_string("separator");
+        } else {
+            val = g_variant_new_boolean(TRUE);
+        }
+        g_dbus_method_invocation_return_value(invocation, g_variant_new("(v)", val));
+        return;
+    }
+    if (g_strcmp0(method_name, "Event") == 0) {
+        gint32 id = 0;
+        const gchar* event_id = NULL;
+        g_variant_get(params, "(i&svu)", &id, &event_id, NULL, NULL);
+        if (g_strcmp0(event_id, "clicked") == 0) {
+            if (id == 1) {
+                tray_restore_window();
+            } else if (id == 3) {
+                sni_tray_hide();
+                if (g_tray_app_held && g_app) {
+                    g_application_release(G_APPLICATION(g_app));
+                    g_tray_app_held = false;
+                }
+                if (g_app) g_application_quit(G_APPLICATION(g_app));
+            }
+        }
+        g_dbus_method_invocation_return_value(invocation, NULL);
+        return;
+    }
+    if (g_strcmp0(method_name, "AboutToShow") == 0) {
+        g_dbus_method_invocation_return_value(invocation, g_variant_new("(b)", FALSE));
+        return;
+    }
+    g_dbus_method_invocation_return_value(invocation, NULL);
+}
+
+static GVariant* on_menu_get_property(
+    GDBusConnection*, const gchar*, const gchar*, const gchar*,
+    const gchar* prop_name, GError**, gpointer) {
+    if (g_strcmp0(prop_name, "Version") == 0) return g_variant_new_uint32(3);
+    if (g_strcmp0(prop_name, "TextDirection") == 0) return g_variant_new_string("ltr");
+    if (g_strcmp0(prop_name, "Status") == 0) return g_variant_new_string("normal");
+    return NULL;
+}
+
+static const GDBusInterfaceVTable g_sni_vtable = { on_sni_method_call, on_sni_get_property, NULL, {0} };
+static const GDBusInterfaceVTable g_menu_vtable = { on_menu_method_call, on_menu_get_property, NULL, {0} };
+
+static void sni_register_with_watcher(void) {
+    if (!g_sni_conn || g_sni_bus_name.empty()) return;
+    g_dbus_connection_call(
+        g_sni_conn,
+        "org.kde.StatusNotifierWatcher",
+        "/StatusNotifierWatcher",
+        "org.kde.StatusNotifierWatcher",
+        "RegisterStatusNotifierItem",
+        g_variant_new("(s)", g_sni_bus_name.c_str()),
+        NULL,
+        G_DBUS_CALL_FLAGS_NONE,
+        -1,
+        NULL,
+        NULL,
+        NULL
+    );
+}
+
+static void on_sni_watcher_appeared(GDBusConnection*, const gchar*, const gchar*, gpointer) {
+    if (g_in_tray) sni_register_with_watcher();
+}
+
+static void on_sni_name_acquired(GDBusConnection*, const gchar*, gpointer) {
+    if (g_in_tray) sni_register_with_watcher();
+}
+
+static void sni_tray_show(void) {
+    if (g_headless_mode) return;
+    if (!g_sni_node_info) g_sni_node_info = g_dbus_node_info_new_for_xml(g_sni_xml, NULL);
+    if (!g_menu_node_info) g_menu_node_info = g_dbus_node_info_new_for_xml(g_dbusmenu_xml, NULL);
+    if (!g_sni_conn) {
+        g_sni_conn = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+    }
+    if (!g_sni_conn || !g_sni_node_info || !g_menu_node_info) return;
+    if (g_sni_bus_name.empty()) {
+        g_sni_bus_name = "org.kde.StatusNotifierItem-" + std::to_string((long)getpid()) + "-1";
+    }
+    if (g_sni_reg_id == 0) {
+        g_sni_reg_id = g_dbus_connection_register_object(
+            g_sni_conn, "/StatusNotifierItem", g_sni_node_info->interfaces[0], &g_sni_vtable, NULL, NULL, NULL
+        );
+    }
+    if (g_menu_reg_id == 0) {
+        g_menu_reg_id = g_dbus_connection_register_object(
+            g_sni_conn, "/MenuBar", g_menu_node_info->interfaces[0], &g_menu_vtable, NULL, NULL, NULL
+        );
+    }
+    if (g_sni_owner_id == 0) {
+        g_sni_owner_id = g_bus_own_name_on_connection(
+            g_sni_conn, g_sni_bus_name.c_str(), G_BUS_NAME_OWNER_FLAGS_NONE, on_sni_name_acquired, NULL, NULL, NULL
+        );
+    } else {
+        sni_register_with_watcher();
+    }
+    if (g_sni_watcher_id == 0) {
+        g_sni_watcher_id = g_bus_watch_name_on_connection(
+            g_sni_conn, "org.kde.StatusNotifierWatcher", G_BUS_NAME_WATCHER_FLAGS_NONE, on_sni_watcher_appeared, NULL, NULL, NULL
+        );
+    }
+}
+
+static void sni_tray_hide(void) {
+    if (g_sni_watcher_id) {
+        g_bus_unwatch_name(g_sni_watcher_id);
+        g_sni_watcher_id = 0;
+    }
+    if (g_sni_owner_id) {
+        g_bus_unown_name(g_sni_owner_id);
+        g_sni_owner_id = 0;
+    }
+    if (g_sni_conn) {
+        if (g_sni_reg_id) {
+            g_dbus_connection_unregister_object(g_sni_conn, g_sni_reg_id);
+            g_sni_reg_id = 0;
+        }
+        if (g_menu_reg_id) {
+            g_dbus_connection_unregister_object(g_sni_conn, g_menu_reg_id);
+            g_menu_reg_id = 0;
+        }
+    }
+}
+
+static void sni_tray_cleanup(void) {
+    sni_tray_hide();
+    if (g_sni_conn) {
+        g_object_unref(g_sni_conn);
+        g_sni_conn = NULL;
+    }
+    if (g_sni_node_info) {
+        g_dbus_node_info_unref(g_sni_node_info);
+        g_sni_node_info = NULL;
+    }
+    if (g_menu_node_info) {
+        g_dbus_node_info_unref(g_menu_node_info);
+        g_menu_node_info = NULL;
+    }
+    if (g_tray_app_held && g_app) {
+        g_application_release(G_APPLICATION(g_app));
+        g_tray_app_held = false;
+    }
+}
+
+static void tray_hide_window(void) {
+    if (!g_window || g_headless_mode) return;
+    if (!g_tray_app_held && g_app) {
+        g_application_hold(G_APPLICATION(g_app));
+        g_tray_app_held = true;
+    }
+    g_in_tray = true;
+    sni_tray_show();
+    gtk_widget_set_visible(g_window, FALSE);
+}
+
+static void tray_restore_window(void) {
+    if (!g_window) return;
+    g_in_tray = false;
+    sni_tray_hide();
+    gtk_widget_set_visible(g_window, TRUE);
+    gtk_window_unminimize(GTK_WINDOW(g_window));
+    gtk_window_present(GTK_WINDOW(g_window));
+    if (g_drawing_area) gtk_widget_grab_focus(g_drawing_area);
+    if (g_tray_app_held && g_app) {
+        g_application_release(G_APPLICATION(g_app));
+        g_tray_app_held = false;
+    }
+}
+
+static void on_surface_state_notify(GdkSurface* surf, GParamSpec*, gpointer) {
+    if (!surf || !GDK_IS_TOPLEVEL(surf) || !g_window || g_headless_mode) return;
+    GdkToplevelState state = gdk_toplevel_get_state(GDK_TOPLEVEL(surf));
+    if ((state & GDK_TOPLEVEL_STATE_MINIMIZED) && g_minimize_to_tray.load() && !g_in_tray && gtk_widget_get_visible(g_window)) {
+        tray_hide_window();
+    }
+}
+
+static void on_window_realize(GtkWidget* widget, gpointer) {
+    if (!widget || g_headless_mode) return;
+    GdkSurface* surf = gtk_native_get_surface(GTK_NATIVE(widget));
+    if (surf) {
+        g_signal_connect(surf, "notify::state", G_CALLBACK(on_surface_state_notify), NULL);
+    }
+}
 
 struct PrintData {
     int tab_idx;
@@ -630,6 +1002,7 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
         gtk_widget_add_tick_callback(g_drawing_area, on_tick, NULL, NULL);
 
         gtk_window_set_child(GTK_WINDOW(g_window), g_drawing_area);
+        g_signal_connect(g_window, "realize", G_CALLBACK(on_window_realize), NULL);
         gtk_window_present(GTK_WINDOW(g_window));
         gtk_widget_grab_focus(g_drawing_area);
     }
@@ -693,6 +1066,7 @@ void main_l_cleanup(void) {
     if (g_headless_stdin_thread.joinable()) {
         g_headless_stdin_thread.detach();
     }
+    sni_tray_cleanup();
     if (g_app) {
         g_object_unref(g_app);
         g_app = NULL;
@@ -829,6 +1203,29 @@ void main_l_set_tab_status(const char* owner, const char* status_text) {
 void main_l_print_info_owner(const char* owner, const char* msg) {
     (void)owner;
     (void)msg;
+}
+
+void main_l_set_minimize_to_tray(int enabled) {
+    g_minimize_to_tray.store(enabled != 0);
+}
+
+int main_l_get_minimize_to_tray(void) {
+    return g_minimize_to_tray.load() ? 1 : 0;
+}
+
+static gboolean tray_action_idle(gpointer data) {
+    int action = (int)(intptr_t)data;
+    if (action == 0) {
+        tray_hide_window();
+    } else {
+        tray_restore_window();
+    }
+    return G_SOURCE_REMOVE;
+}
+
+void main_l_tray_action(int action) {
+    if (g_headless_mode) return;
+    g_idle_add(tray_action_idle, (gpointer)(intptr_t)action);
 }
 
 // satisfy llvm compiler-rt linking requirement on linux

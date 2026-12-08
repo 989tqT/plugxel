@@ -7,7 +7,7 @@ use url::Url;
 
 // minisign public key for registry signature verification (baked in at build time)
 // generated with: minisign -G -p pubkey_new.txt -s passkey_new.txt
-const REGISTRY_PUBKEY: &str = "RWQZFvnyykSobBmh4FOLeHNPnxqM+nHHWuVa4aOnwmQ6CLoE1Yh995wf";
+const REGISTRY_PUBKEY: &str = "RWQzbnp3KYITRCio9k7tNQfsA5CHhXYIZ6UePoKSszgT19k58I1WE9H6";
 
 /// enforce HTTPS scheme for registry/WASM downloads (defense in depth)
 /// allows HTTP only for loopback addresses (127.0.0.1/localhost) for test infra
@@ -148,13 +148,21 @@ pub fn c_check(_args: *const i8) -> i32 {
     });
     let temp_dir = env::temp_dir();
     let temp_file = temp_dir.join("pluglists.json");
+    let sig_file = temp_file.with_extension("json.minisig");
     let temp_path = temp_file.to_str().unwrap();
+    // clear stale cached registry and signature before fresh check
+    let _ = fs::remove_file(&temp_file);
+    let _ = fs::remove_file(&sig_file);
     let last_hr = download_file_hr(&registry_url, temp_path);
     let mut ok = last_hr == 0;
     if !ok {
-        // local fallback copy registry from pluglists.json if download fail
+        // local fallback copy registry and sibling signature if offline
         if let Some(local_registry) = find_local_file("pluglists.json") {
-            if let Ok(_) = fs::copy(&local_registry, temp_path) {
+            if fs::copy(&local_registry, temp_path).is_ok() {
+                let local_sig = local_registry.with_extension("json.minisig");
+                if local_sig.exists() {
+                    let _ = fs::copy(&local_sig, &sig_file);
+                }
                 ok = true;
             }
         }
@@ -171,6 +179,7 @@ pub fn c_check(_args: *const i8) -> i32 {
         if let Err(e) = verify_registry_signature(registry_path) {
             print_error(&format!("[SECURITY] Registry verification failed: {}", e));
             let _ = fs::remove_file(temp_path);
+            let _ = fs::remove_file(&sig_file);
             return -1;
         }
         
@@ -211,6 +220,7 @@ pub fn c_check(_args: *const i8) -> i32 {
             print_info("Failed to read plugin list from temp storage.");
         }
         let _ = fs::remove_file(temp_path);
+        let _ = fs::remove_file(&sig_file);
     } else {
         print_info(&format!("Network Error: Could not fetch plugin list from Github. Last HRESULT=0x{:08X}", last_hr as u32));
     }

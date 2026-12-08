@@ -32,25 +32,21 @@ pub fn check_daemon_alive(port: u16) -> Option<String> {
 pub fn ca_status(ca: &CaAuthority) -> (bool, String) {
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("certutil");
-        cmd.args(["-user", "-store", "Root", "Plugxel pYTB Local Root CA"])
-            .creation_flags(CREATE_NO_WINDOW);
-        match cmd.output() {
-            Ok(out) => {
-                let text = String::from_utf8_lossy(&out.stdout).to_string();
-                let fp = ca.fingerprint_sha256_hex();
-                let trusted = out.status.success()
-                    && text.to_ascii_lowercase().contains(&fp[..16]);
-                if trusted {
-                    (true, "TRUSTED in Windows CurrentUser\\Root".to_string())
-                } else if out.status.success() {
-                    (false, "FOUND in store but fingerprint mismatch (reinstall recommended)".to_string())
-                } else {
-                    (false, "NOT INSTALLED in Windows CurrentUser\\Root".to_string())
+        let fp = ca.fingerprint_sha256_hex();
+        for (label, args) in [
+            ("LocalMachine\\Root", vec!["-store", "Root", "Plugxel pYTB Local Root CA"]),
+            ("CurrentUser\\Root", vec!["-user", "-store", "Root", "Plugxel pYTB Local Root CA"]),
+        ] {
+            let mut cmd = Command::new("certutil");
+            cmd.args(&args).creation_flags(CREATE_NO_WINDOW);
+            if let Ok(out) = cmd.output() {
+                let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+                if out.status.success() && text.contains(&fp[..16]) {
+                    return (true, format!("TRUSTED in Windows {}", label));
                 }
             }
-            Err(e) => (false, format!("certutil check failed: {}", e)),
         }
+        (false, "NOT INSTALLED in Windows Root store".to_string())
     }
     #[cfg(not(windows))]
     {
@@ -73,27 +69,33 @@ pub fn ca_install(ca_dir: &Path, ca: &CaAuthority) -> Result<String, String> {
 
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("certutil");
-        cmd.args([
-            "-user",
-            "-addstore",
-            "-f",
-            "Root",
-            &crt_path.to_string_lossy(),
-        ])
-        .creation_flags(CREATE_NO_WINDOW);
-        let out = cmd
-            .output()
-            .map_err(|e| format!("failed to run certutil: {}", e))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            return Err(format!("certutil failed: {} {}", stdout.trim(), err.trim()));
-        }
+        let crt_str = crt_path.to_string_lossy().to_string();
+        // prefer LocalMachine\Root when running elevated (no interactive cryptui prompt)
+        let lm_out = Command::new("certutil")
+            .args(["-addstore", "-f", "Root", &crt_str])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let (store_name, ok_out) = match lm_out {
+            Ok(out) if out.status.success() => ("LocalMachine\\Root", out),
+            _ => {
+                let usr_out = Command::new("certutil")
+                    .args(["-user", "-addstore", "-f", "Root", &crt_str])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .map_err(|e| format!("failed to run certutil: {}", e))?;
+                if !usr_out.status.success() {
+                    let err = String::from_utf8_lossy(&usr_out.stderr);
+                    let stdout = String::from_utf8_lossy(&usr_out.stdout);
+                    return Err(format!("certutil failed: {} {}", stdout.trim(), err.trim()));
+                }
+                ("CurrentUser\\Root", usr_out)
+            }
+        };
+        let _ = ok_out;
         let ff_note = configure_firefox_enterprise_roots_windows();
         return Ok(format!(
-            "Root CA installed in Windows CurrentUser\\Root (Chrome/Edge/Brave/Opera ready).\n{}",
-            ff_note
+            "Root CA installed in Windows {} (Chrome/Edge/Brave/Opera ready).\n{}",
+            store_name, ff_note
         ));
     }
 
@@ -141,19 +143,28 @@ fn configure_firefox_enterprise_roots_windows() -> String {
 pub fn ca_uninstall() -> Result<String, String> {
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("certutil");
-        cmd.args(["-user", "-delstore", "Root", "Plugxel pYTB Local Root CA"])
-            .creation_flags(CREATE_NO_WINDOW);
-        let out = cmd
-            .output()
-            .map_err(|e| format!("certutil failed: {}", e))?;
-        if !out.status.success() {
-            return Err(format!(
-                "certutil -delstore returned: {}",
-                String::from_utf8_lossy(&out.stdout).trim()
-            ));
+        let mut removed = Vec::new();
+        for (label, args) in [
+            ("LocalMachine\\Root", vec!["-delstore", "Root", "Plugxel pYTB Local Root CA"]),
+            ("CurrentUser\\Root", vec!["-user", "-delstore", "Root", "Plugxel pYTB Local Root CA"]),
+        ] {
+            if let Ok(out) = Command::new("certutil")
+                .args(&args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                if out.status.success() {
+                    removed.push(label);
+                }
+            }
         }
-        Ok("Removed Plugxel pYTB Local Root CA from Windows CurrentUser\\Root.".to_string())
+        if removed.is_empty() {
+            return Err("No Plugxel pYTB Local Root CA found in Windows Root stores.".to_string());
+        }
+        Ok(format!(
+            "Removed Plugxel pYTB Local Root CA from {}.",
+            removed.join(" & ")
+        ))
     }
     #[cfg(not(windows))]
     {

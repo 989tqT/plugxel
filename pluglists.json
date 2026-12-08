@@ -26,7 +26,7 @@
       "version": "1.0.0",
       "description": "Cross-browser YouTube adblocker & SponsorBlock suite via local HTTPS/PAC MITM proxy + Stealth JS",
       "official": true,
-      "sha256": "7c58db61adf03e125c47f42fa0956257504c337eedcc36da4e3067f963fa295a",
+      "sha256": "7600b233c8b3df6dd1c90dbdf7d18b6866ef02c39107f51e083f31ba8cb4f9df",
       "permissions_hash": "e023add913f31d4a70d249cebc6d7233cb465842e25fc1bcc690e39dd361a1fa"
     }
   ]

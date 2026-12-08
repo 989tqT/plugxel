@@ -21,6 +21,8 @@ mod mocks {
     #[no_mangle] pub extern "C" fn main_w_get_tab_owner(_tab_idx: i32, _buf: *mut u8, _max_len: i32) -> i32 { 0 }
     #[no_mangle] pub extern "C" fn main_w_set_tab_cwd(_tab_idx: i32, _path: *const c_char) {}
     #[no_mangle] pub extern "C" fn main_w_get_current_print_tab() -> i32 { 0 }
+    #[no_mangle] pub extern "C" fn main_w_set_tab_status(_owner: *const c_char, _status: *const c_char) {}
+    #[no_mangle] pub extern "C" fn main_w_print_info_owner(_owner: *const c_char, _msg: *const c_char) {}
 }
 
 #[cfg(not(windows))]
@@ -36,6 +38,8 @@ mod mocks {
     #[no_mangle] pub extern "C" fn main_l_get_tab_owner(_tab_idx: i32, _buf: *mut u8, _max_len: i32) -> i32 { 0 }
     #[no_mangle] pub extern "C" fn main_l_set_tab_cwd(_tab_idx: i32, _path: *const c_char) {}
     #[no_mangle] pub extern "C" fn main_l_get_current_print_tab() -> i32 { 0 }
+    #[no_mangle] pub extern "C" fn main_l_set_tab_status(_owner: *const c_char, _status: *const c_char) {}
+    #[no_mangle] pub extern "C" fn main_l_print_info_owner(_owner: *const c_char, _msg: *const c_char) {}
 }
 
 #[test]

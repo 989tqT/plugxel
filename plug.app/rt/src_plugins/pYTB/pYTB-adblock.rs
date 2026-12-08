@@ -6,27 +6,17 @@ mod bridge;
 static mut TAB_INITIALIZED: bool = false;
 
 fn print_banner() {
-    bridge::print_info("+-------------------------------------------------------------------+");
-    bridge::print_info("|  pYTB-adblock v1.0.0 :: Wire MITM + Stealth JS + SponsorBlock     |");
-    bridge::print_info("+-------------------------------------------------------------------+");
-    bridge::print_info("|  Engine Layers:                                                   |");
-    bridge::print_info("|   1. Rust HTTPS/PAC Proxy  (Alt-Svc strip, pre-parse JSON/HTML)   |");
-    bridge::print_info("|   2. Stealth MAIN Scriptlet (toString mask, decoy-probe shield)   |");
-    bridge::print_info("|   3. SABR/SSAI Guard       (honeypot-safe skip, live-safe scrub)  |");
-    bridge::print_info("|   4. SponsorBlock          (SHA-256 4-hex k-anonymity API)        |");
-    bridge::print_info("+-------------------------------------------------------------------+");
-    bridge::print_info("Type commands directly inside this tab (no '/' prefix required):");
-    bridge::print_info("  setup                 One-step CA install + start proxy + PAC on");
-    bridge::print_info("  off                   Disable system PAC + stop proxy cleanly");
-    bridge::print_info("  status | doctor       Inspect daemon, CA trust, PAC & browsers");
-    bridge::print_info("  ca <install|uninstall|status>   Manage local Root CA store");
-    bridge::print_info("  proxy <on|off>                  Toggle YouTube-scoped PAC proxy");
-    bridge::print_info("  mode <wire+js|hybrid|userscript|embed>  Set adblock strategy");
-    bridge::print_info("  sb <on|off|cats c1,c2>          Configure SponsorBlock");
-    bridge::print_info("  sabr <on|off> | spoof <on|off> | embed <on|off> | badge <on|off>");
-    bridge::print_info("  whitelist <add|del> <channel>   Manage channel allowlist");
-    bridge::print_info("  export [dir]          Write MV3 ext + .user.js browser kit");
-    bridge::print_info("  start | stop | restart | help");
+    bridge::print_info("pYTB-adblock v1.0.0 :: Wire MITM + Stealth JS + SponsorBlock");
+    bridge::print_info("------------------------------------------------------------");
+    bridge::print_info("  Lifecycle   setup | off | start | stop | restart");
+    bridge::print_info("  Inspect     status | doctor | config | help");
+    bridge::print_info("  Trust/PAC   ca <install|uninstall|status> | proxy <on|off>");
+    bridge::print_info("  Strategy    mode <wire+js|hybrid|userscript|embed>");
+    bridge::print_info("  Filters     sb <on|off|cats c1,c2> | whitelist <add|del> <ch>");
+    bridge::print_info("  Guards      sabr <on|off> | spoof <on|off> | embed <on|off>");
+    bridge::print_info("  BrowserKit  export [dir]");
+    bridge::print_info("------------------------------------------------------------");
+    bridge::print_info("Tip: Live stats update automatically above. Omit '/' here.");
 }
 
 fn dispatch_subcommand(raw: &str) {
@@ -57,7 +47,7 @@ fn dispatch_subcommand(raw: &str) {
         "start" => bridge::exec_proxy(&["start"]),
         "stop" => bridge::exec_proxy(&["stop"]),
         "restart" => bridge::exec_proxy(&["restart"]),
-        "status" | "stats" => bridge::exec_proxy(&["status"]),
+        "status" | "stats" | "live" => bridge::exec_proxy(&["status"]),
         "doctor" => bridge::exec_proxy(&["doctor"]),
         "ca" => {
             let sub = tokens.get(1).copied().unwrap_or("status");
@@ -105,13 +95,16 @@ fn dispatch_subcommand(raw: &str) {
                 _ => bridge::print_error("Usage: sb <on|off|cats c1,c2>"),
             }
         }
-        "sabr" | "spoof" | "embed" | "badge" => {
+        "sabr" | "spoof" | "embed" => {
             let flag = tokens.get(1).copied().unwrap_or("");
             if flag == "on" || flag == "off" {
                 bridge::exec_proxy(&["config", cmd.as_str(), flag]);
             } else {
                 bridge::print_error(&format!("Usage: {} <on|off>", cmd));
             }
+        }
+        "badge" => {
+            bridge::print_info("[pYTB] On-page YouTube badge removed; live telemetry runs in this tab.");
         }
         "whitelist" => {
             let sub = tokens.get(1).copied().unwrap_or("");

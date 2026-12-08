@@ -49,7 +49,12 @@ struct TabState {
     int input_cursor = 0;
     std::string plugin_owner = "";
     std::wstring cwd = L""; // Current Working Directory for Native mode
+    std::wstring status_banner = L"";
 };
+
+static inline int tab_status_height(const TabState& t) {
+    return t.status_banner.empty() ? 0 : 48;
+}
 
 HWND g_hwnd = NULL;
 HFONT g_mono_font = NULL;
@@ -289,7 +294,7 @@ void push_line(const std::wstring& s, COLORREF color) {
     rewrap_tab(g_active_tab, content_width);
 
     if (t.follow_on_output || !t.user_scrolled) {
-        int avail = (rc.bottom - rc.top) - (44 + 28 + 8) - 12;
+        int avail = (rc.bottom - rc.top) - (44 + 28 + tab_status_height(t) + 8) - 12;
         if (avail < 0) avail = 0;
         int diff = t.content_total_height - avail;
         if (diff < 0) diff = 0;
@@ -312,7 +317,7 @@ void push_line_tab(int tabidx, const std::wstring& s, COLORREF color) {
     rewrap_tab(tabidx, content_width);
 
     if (t.follow_on_output || !t.user_scrolled) {
-        int avail = (rc.bottom - rc.top) - (44 + 28 + 8) - 12;
+        int avail = (rc.bottom - rc.top) - (44 + 28 + tab_status_height(t) + 8) - 12;
         if (avail < 0) avail = 0;
         int diff = t.content_total_height - avail;
         if (diff < 0) diff = 0;
@@ -355,6 +360,7 @@ static void render(HDC hdc) {
     bool tab_user_scrolled = false;
     bool tab_request_scroll_to_bottom = false;
     bool tab_follow_on_output = false; (void)tab_follow_on_output;
+    std::wstring status_banner_copy;
     {
         std::lock_guard<std::mutex> lk(g_mutex);
         if (g_tabs.empty()) {
@@ -374,6 +380,7 @@ static void render(HDC hdc) {
         tab_user_scrolled = g_tabs[active_index].user_scrolled;
         tab_request_scroll_to_bottom = g_tabs[active_index].request_scroll_to_bottom;
         tab_follow_on_output = g_tabs[active_index].follow_on_output;
+        status_banner_copy = g_tabs[active_index].status_banner;
     }
 
     g_content_scroll = tab_content_scroll;
@@ -418,7 +425,40 @@ static void render(HDC hdc) {
     int char_w = az.cx;
     int line_h = az.cy + 6;
 
-    RECT content = r; content.top = tabr.bottom; content.left = r.left + 16; content.right = r.right - 16; content.bottom = r.bottom - 8;
+    int status_h = status_banner_copy.empty() ? 0 : 48;
+    if (status_h > 0) {
+        RECT panel = {r.left + 16, tabr.bottom + 2, r.right - 16, tabr.bottom + 46};
+        HBRUSH pbr = CreateSolidBrush(RGB(22, 27, 34));
+        FillRect(hdc, &panel, pbr);
+        DeleteObject(pbr);
+
+        bool is_offline = status_banner_copy.find(L"OFFLINE") != std::wstring::npos;
+        COLORREF accent = is_offline ? RGB(248, 113, 113) : RGB(74, 222, 128);
+        RECT bar = {panel.left, panel.top, panel.left + 3, panel.bottom};
+        HBRUSH abr = CreateSolidBrush(accent);
+        FillRect(hdc, &bar, abr);
+        DeleteObject(abr);
+
+        RECT bdr = {panel.left, panel.bottom, panel.right, panel.bottom + 1};
+        HBRUSH bbr = CreateSolidBrush(RGB(45, 55, 72));
+        FillRect(hdc, &bdr, bbr);
+        DeleteObject(bbr);
+
+        size_t nl_pos = status_banner_copy.find(L'\n');
+        std::wstring s1 = (nl_pos == std::wstring::npos) ? status_banner_copy : status_banner_copy.substr(0, nl_pos);
+        std::wstring s2 = (nl_pos == std::wstring::npos) ? L"" : status_banner_copy.substr(nl_pos + 1);
+
+        RECT sr1 = {panel.left + 10, panel.top + 4, panel.right - 8, panel.top + 24};
+        SetTextColor(hdc, is_offline ? RGB(252, 185, 185) : RGB(210, 248, 222));
+        DrawTextW(hdc, s1.c_str(), (int)s1.size(), &sr1, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+        if (!s2.empty()) {
+            RECT sr2 = {panel.left + 10, panel.top + 24, panel.right - 8, panel.bottom - 2};
+            SetTextColor(hdc, RGB(155, 180, 200));
+            DrawTextW(hdc, s2.c_str(), (int)s2.size(), &sr2, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+        }
+    }
+
+    RECT content = r; content.top = tabr.bottom + status_h; content.left = r.left + 16; content.right = r.right - 16; content.bottom = r.bottom - 8;
     COLORREF content_bg_color = RGB(16,16,16);
     HBRUSH content_bg = CreateSolidBrush(content_bg_color);
     FillRect(hdc, &content, content_bg);
@@ -796,7 +836,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     t.content_scroll = t.content_scroll_target;
                     if (t.content_total_height > 0) {
                         RECT rc; GetClientRect(hwnd, &rc);
-                        int tabbar_h = 44 + 28 + 8 + 12;
+                        int tabbar_h = 44 + 28 + tab_status_height(t) + 8 + 12;
                         int ch = (rc.bottom - rc.top) - tabbar_h;
                         float maxc = (t.content_total_height > ch) ? (float)(t.content_total_height - ch + 24) : 0.0f;
                         if (t.content_scroll < 0.0f) t.content_scroll = 0.0f;
@@ -843,7 +883,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                         int avail = 0;
                         RECT rc; GetClientRect(g_hwnd, &rc);
                         RECT tabr = rc; tabr.top = 44; tabr.bottom = 44 + 28;
-                        avail = (rc.bottom - rc.top) - (tabr.bottom + 8) - 12;
+                        avail = (rc.bottom - rc.top) - (tabr.bottom + tab_status_height(tab) + 8) - 12;
                         int diff = tab.content_total_height - avail;
                         if (diff < 0) diff = 0;
                         tab.content_scroll_target = (float)diff;
@@ -947,7 +987,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 float ratio = (max_y > min_y) ? (float)(drag_y - min_y) / (float)(max_y - min_y) : 0.0f;
                 RECT rc; GetClientRect(hwnd, &rc);
                 RECT tabr = rc; tabr.top = 44; tabr.bottom = 44 + 28;
-                int ch = (rc.bottom - rc.top) - (tabr.bottom + 8) - 12;
+                int ch = (rc.bottom - rc.top) - (tabr.bottom + tab_status_height(t) + 8) - 12;
                 float maxc = 0.0f;
                 if (t.content_total_height > ch) maxc = (float)(t.content_total_height - ch + 24);
                 t.content_scroll_target = ratio * maxc;
@@ -987,8 +1027,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         hover_tab_update(hwnd, tab_close_hit_test(pt, g_tab_close_rects));
 
         // use modular hover effect for text lines
+        int cur_status_h = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_mutex);
+            if (g_active_tab >= 0 && g_active_tab < (int)g_tabs.size()) {
+                cur_status_h = tab_status_height(g_tabs[g_active_tab]);
+            }
+        }
         RECT content_rc; GetClientRect(hwnd, &content_rc);
-        content_rc.top = 44 + 28; // Below header and tabs
+        content_rc.top = 44 + 28 + cur_status_h; // Below header, tabs, and optional status bar
         content_rc.left += 16; content_rc.right -= 16; content_rc.bottom -= 8;
         
         if (PtInRect(&content_rc, pt)) {
@@ -1060,7 +1107,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     idx = g_active_tab;
                     TabState &t = g_tabs[idx];
                     t.content_scroll_target -= (float)delta;
-                    int ch = (r.bottom - r.top) - (tabr.bottom + 8) - 12;
+                    int ch = (r.bottom - r.top) - (tabr.bottom + tab_status_height(t) + 8) - 12;
                     float maxc = 0.0f;
                     if (t.content_total_height > ch) {
                         maxc = (float)(t.content_total_height - ch + 24);
@@ -1137,7 +1184,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
         // start text selection
         RECT content_rc; GetClientRect(hwnd, &content_rc);
-        content_rc.top = 44 + 28; content_rc.left += 16; content_rc.right -= 16; content_rc.bottom -= 8;
+        int cur_status_h = (g_active_tab >= 0 && g_active_tab < (int)g_tabs.size()) ? tab_status_height(g_tabs[g_active_tab]) : 0;
+        content_rc.top = 44 + 28 + cur_status_h; content_rc.left += 16; content_rc.right -= 16; content_rc.bottom -= 8;
         if (PtInRect(&content_rc, pt)) {
             HDC hdc = GetDC(hwnd);
             HFONT oldf = (HFONT)SelectObject(hdc, g_mono_font);
@@ -1490,5 +1538,54 @@ extern "C" int main_w_get_active_tab(void) {
 
 extern "C" int main_w_get_current_print_tab(void) {
     return g_active_tab; // For now, we assume print goes to active tab.
+}
+
+extern "C" void main_w_set_tab_status(const char* owner, const char* status_text) {
+    if (!g_hwnd || !owner) return;
+    std::wstring w_status;
+    if (status_text && *status_text) {
+        int n = MultiByteToWideChar(CP_UTF8, 0, status_text, -1, NULL, 0);
+        if (n > 1) {
+            w_status.resize(n - 1);
+            MultiByteToWideChar(CP_UTF8, 0, status_text, -1, &w_status[0], n);
+        }
+    }
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (auto& t : g_tabs) {
+            if (t.plugin_owner == owner && t.status_banner != w_status) {
+                t.status_banner = w_status;
+                changed = true;
+            }
+        }
+    }
+    if (changed) {
+        PostMessageW(g_hwnd, WM_APP_INVALIDATE, 0, 0);
+    }
+}
+
+extern "C" void main_w_print_info_owner(const char* owner, const char* msg) {
+    if (!g_hwnd || !owner || !msg) return;
+    std::vector<int> targets;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (int i = 0; i < (int)g_tabs.size(); ++i) {
+            if (g_tabs[i].plugin_owner == owner) {
+                targets.push_back(i);
+            }
+        }
+    }
+    if (targets.empty()) return;
+    size_t msg_len = strlen(msg) + 1;
+    COLORREF col = COL_USER;
+    for (int tab_idx : targets) {
+        char* buf = (char*)malloc(sizeof(int) + sizeof(COLORREF) + msg_len);
+        if (!buf) continue;
+        memcpy(buf, &tab_idx, sizeof(int));
+        memcpy(buf + sizeof(int), &col, sizeof(COLORREF));
+        memcpy(buf + sizeof(int) + sizeof(COLORREF), msg, msg_len);
+        PostMessageW(g_hwnd, WM_APP_PRINT_TAB, 0, (LPARAM)buf);
+    }
 }
 

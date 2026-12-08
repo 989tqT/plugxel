@@ -64,7 +64,7 @@ Typing `/pYTB-adblock` opens a dedicated `pYTB-adblock` tab. Subsequent commands
 | `proxy <on\|off>` | Toggles YouTube-scoped OS PAC (`http://127.0.0.1:8787/proxy.pac`). |
 | `mode <wire+js\|hybrid\|userscript\|embed>` | Switches adblocking strategy. |
 | `sb <on\|off\|cats c1,c2>` | Toggles SponsorBlock or sets active categories (`sponsor,selfpromo,intro,outro,...`). |
-| `sabr <on\|off>` / `spoof <on\|off>` / `embed <on\|off>` / `badge <on\|off>` | Toggles SABR/SSAI scrubbing, decoy ad-telemetry spoofing, locked-player embed fallback, or HUD badge. |
+| `sabr <on\|off>` / `spoof <on\|off>` / `embed <on\|off>` | Toggles SABR/SSAI scrubbing, decoy ad-telemetry spoofing, or locked-player embed fallback. |
 | `whitelist <add\|del> <channel>` | Adds or removes creator channel handles/names/IDs from ad stripping. |
 | `config` | Prints live `config.json`. |
 | `export [dir]` | Exports `pYTB-adblock.user.js` and the MV3 `ext/` folder to `dir` (default: data `kit/` directory). |
@@ -82,4 +82,5 @@ When running (`127.0.0.1:<proxy_port>`, default `8787`), `proxy` serves local he
 - `/pYTB-adblock.user.js` — Standalone stealth Userscript configured from live `config.json`
 - `/config.json` — Active JSON configuration consumed by the MV3 background service worker
 - `/stats.json` / `/health` — JSON counters (`ads_stripped`, `sponsor_skipped`, etc.)
-- `/stats/bump` (`POST`) — Telemetry increment endpoint from the MV3 isolated bridge
+- `/live.json` — Combined live engine state and real-time counters displayed exclusively in the `pYTB-adblock` Plugxel tab HUD
+- `/stats/bump` (`POST`) — Telemetry increment endpoint from `MAIN` world (`sendBeacon`) or the MV3 isolated bridge

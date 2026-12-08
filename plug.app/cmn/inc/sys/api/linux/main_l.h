@@ -102,6 +102,8 @@ void main_l_set_tab_owner(int tab_idx, const char* owner);
 int main_l_get_tab_owner(int tab_idx, char* buf, int max_len);
 void main_l_set_tab_cwd(int tab_idx, const char* cwd);
 int main_l_get_current_print_tab(void);
+void main_l_set_tab_status(const char* owner, const char* status_text);
+void main_l_print_info_owner(const char* owner, const char* msg);
 
 #ifdef __cplusplus
 }

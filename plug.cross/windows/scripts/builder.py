@@ -114,6 +114,22 @@ def build_rust_plugins(tools, env):
         shutil.copy2(src_toml, dst_toml)
         print("[SUCCESS] Copied plugin.toml")
 
+def safe_copy_exe(src: Path, dst: Path):
+    # stop our own running daemon or park locked target before replacing binary
+    if dst.exists() and dst.name == "proxy.exe":
+        subprocess.run([str(dst), "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        shutil.copy2(src, dst)
+    except PermissionError:
+        old_dst = dst.with_suffix(".exe.old")
+        if old_dst.exists():
+            try:
+                old_dst.unlink()
+            except OSError:
+                pass
+        dst.rename(old_dst)
+        shutil.copy2(src, dst)
+
 def build_pYTB_proxy(rust_target, arch, tools, env):
     proxy_dir = RUST_DIR / "src_plugins" / "pYTB" / "proxy"
     manifest_path = proxy_dir / "Cargo.toml"
@@ -128,13 +144,13 @@ def build_pYTB_proxy(rust_target, arch, tools, env):
     if built_exe.exists():
         release_dir = RELEASE_DIR_BASE / arch
         release_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(built_exe, release_dir / "proxy.exe")
+        safe_copy_exe(built_exe, release_dir / "proxy.exe")
         sys_drive = os.environ.get("SystemDrive", "C:")
         if sys_drive.endswith(":"):
             sys_drive += "\\"
         plugxel_bin_dir = Path(sys_drive) / ".plugxel" / "bin"
         plugxel_bin_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(built_exe, plugxel_bin_dir / "proxy.exe")
+        safe_copy_exe(built_exe, plugxel_bin_dir / "proxy.exe")
         kit_dir = PLUGINS_DIR / "pYTB-adblock"
         kit_dir.mkdir(parents=True, exist_ok=True)
         kit_env = {**env, "PYTB_DATA_DIR": str(proxy_dir / ".build_data")}

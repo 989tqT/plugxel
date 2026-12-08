@@ -41,6 +41,12 @@ mod test_mocks {
 
     #[no_mangle]
     pub extern "C" fn main_w_get_current_print_tab() -> i32 { 0 }
+
+    #[no_mangle]
+    pub extern "C" fn main_w_set_tab_status(_owner: *const c_char, _status: *const c_char) {}
+
+    #[no_mangle]
+    pub extern "C" fn main_w_print_info_owner(_owner: *const c_char, _msg: *const c_char) {}
 }
 
 #[cfg(test)]
@@ -77,5 +83,11 @@ mod test_mocks {
 
     #[no_mangle]
     pub extern "C" fn main_l_get_current_print_tab() -> i32 { 0 }
+
+    #[no_mangle]
+    pub extern "C" fn main_l_set_tab_status(_owner: *const c_char, _status: *const c_char) {}
+
+    #[no_mangle]
+    pub extern "C" fn main_l_print_info_owner(_owner: *const c_char, _msg: *const c_char) {}
 }
 

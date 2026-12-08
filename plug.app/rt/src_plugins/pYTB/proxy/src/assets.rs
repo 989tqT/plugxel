@@ -144,21 +144,6 @@ pub const PYTB_CORE_JS: &str = r#"(() => {
         tp-yt-paper-dialog:has(ytd-enforcement-message-view-model) {
             display: none !important;
         }
-        #pYTB-hud-badge {
-            position: fixed;
-            bottom: 14px;
-            right: 14px;
-            z-index: 2147483647;
-            background: rgba(15, 18, 24, 0.88);
-            color: #9ef0a5;
-            border: 1px solid rgba(110, 231, 183, 0.35);
-            border-radius: 8px;
-            padding: 6px 10px;
-            font: 12px/1.35 ui-monospace, Consolas, monospace;
-            pointer-events: none;
-            backdrop-filter: blur(6px);
-            box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
-        }
     `;
 
     // preserve native Function.prototype.toString branding against kevlar integrity checks
@@ -185,27 +170,17 @@ pub const PYTB_CORE_JS: &str = r#"(() => {
         return wrapper;
     }
 
-    function updateBadge() {
-        if (!cfg.show_badge || !document.body) {
-            const old = document.getElementById('pYTB-hud-badge');
-            if (old) old.remove();
-            return;
-        }
-        let el = document.getElementById('pYTB-hud-badge');
-        if (!el) {
-            el = document.createElement('div');
-            el.id = 'pYTB-hud-badge';
-            document.body.appendChild(el);
-        }
-        el.textContent = `pYTB [${cfg.mode}] | Ads:${blockedAds} | SB:${skippedSponsors}`;
-    }
-
     function notifyStat(kind) {
         if (kind === 'ad') blockedAds++;
         if (kind === 'sb') skippedSponsors++;
-        updateBadge();
+        // stream live telemetry back to plugxel tab bridge (no on-page badge rendered)
         try {
-            window.postMessage({ type: 'pYTB_STAT', kind, blockedAds, skippedSponsors }, '*');
+            if (document.documentElement?.dataset?.pYTBBridge === '1') {
+                window.postMessage({ type: 'pYTB_STAT', kind, blockedAds, skippedSponsors }, '*');
+            } else if (typeof navigator.sendBeacon === 'function') {
+                const payload = new Blob([JSON.stringify({ kind })], { type: 'text/plain' });
+                navigator.sendBeacon(`http://127.0.0.1:${cfg.proxy_port}/stats/bump`, payload);
+            }
         } catch (_) {}
     }
 
@@ -658,7 +633,6 @@ pub const PYTB_CORE_JS: &str = r#"(() => {
         handlePlayerAds();
         clearEnforcementDialogs();
         syncVideoContext();
-        updateBadge();
     }
 
     function scheduleDomPass() {
@@ -898,6 +872,9 @@ api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {{
         .map_err(|e| format!("write background.js failed: {}", e))?;
 
     let isolated_js = r#"const api = typeof browser !== 'undefined' ? browser : chrome;
+if (document.documentElement) {
+  document.documentElement.dataset.pYTBBridge = '1';
+}
 api.runtime.sendMessage({ type: 'GET_CONFIG' }, (resp) => {
   if (resp && resp.config) {
     window.postMessage({ type: 'pYTB_CONFIG_UPDATE', config: resp.config }, '*');

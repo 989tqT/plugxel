@@ -821,6 +821,16 @@ void main_l_request_close(void) {
     }
 }
 
+void main_l_set_tab_status(const char* owner, const char* status_text) {
+    (void)owner;
+    (void)status_text;
+}
+
+void main_l_print_info_owner(const char* owner, const char* msg) {
+    (void)owner;
+    (void)msg;
+}
+
 // satisfy llvm compiler-rt linking requirement on linux
 void __rust_probestack() {}
 

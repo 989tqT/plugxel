@@ -255,6 +255,30 @@ fn handle_local_http_endpoint(
             let json = serde_json::to_vec_pretty(&snap).unwrap_or_else(|_| b"{}".to_vec());
             send_simple_http(stream, 200, "application/json", &json)
         }
+        "/live.json" => {
+            let snap = state.stats.snapshot();
+            let live = serde_json::json!({
+                "running": true,
+                "enabled": cfg.enabled,
+                "mode": cfg.mode,
+                "sponsorblock_enabled": cfg.sponsorblock_enabled,
+                "whitelist_count": cfg.whitelist_channels.len(),
+                "proxy_port": cfg.proxy_port,
+                "requests_total": snap.requests_total,
+                "json_rewritten": snap.json_rewritten,
+                "html_injected": snap.html_injected,
+                "decoy_spoofed": snap.decoy_spoofed,
+                "ads_stripped": snap.ads_stripped,
+                "sponsor_skipped": snap.sponsor_skipped
+            });
+            let json = serde_json::to_vec(&live).unwrap_or_else(|_| b"{}".to_vec());
+            send_simple_http(stream, 200, "application/json", &json)
+        }
+        "/stats/bump" if method == "OPTIONS" => {
+            let head = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+            stream.flush().map_err(|e| e.to_string())
+        }
         "/stats/bump" if method == "POST" => {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
                 if v.get("kind").and_then(|k| k.as_str()) == Some("sb") {

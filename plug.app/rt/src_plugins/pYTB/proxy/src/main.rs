@@ -12,7 +12,9 @@ use ca::CaAuthority;
 use mitm::{run_proxy_server, ProxyState};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(not(windows))]
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -81,6 +83,99 @@ fn cmd_serve(data_dir: &Path) -> Result<(), String> {
     run_proxy_server(state, port)
 }
 
+#[cfg(windows)]
+fn spawn_detached_serve(exe: &Path, data_dir: &Path) -> Result<u32, String> {
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct StartupInfoW {
+        cb: u32,
+        lpReserved: *mut u16,
+        lpDesktop: *mut u16,
+        lpTitle: *mut u16,
+        dwX: u32,
+        dwY: u32,
+        dwXSize: u32,
+        dwYSize: u32,
+        dwXCountChars: u32,
+        dwYCountChars: u32,
+        dwFillAttribute: u32,
+        dwFlags: u32,
+        wShowWindow: u16,
+        cbReserved2: u16,
+        lpReserved2: *mut u8,
+        hStdInput: isize,
+        hStdOutput: isize,
+        hStdError: isize,
+    }
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct ProcessInformation {
+        hProcess: isize,
+        hThread: isize,
+        dwProcessId: u32,
+        dwThreadId: u32,
+    }
+    extern "system" {
+        fn CreateProcessW(
+            lpApplicationName: *const u16,
+            lpCommandLine: *mut u16,
+            lpProcessAttributes: *const std::ffi::c_void,
+            lpThreadAttributes: *const std::ffi::c_void,
+            bInheritHandles: i32,
+            dwCreationFlags: u32,
+            lpEnvironment: *const std::ffi::c_void,
+            lpCurrentDirectory: *const u16,
+            lpStartupInfo: *const StartupInfoW,
+            lpProcessInformation: *mut ProcessInformation,
+        ) -> i32;
+        fn CloseHandle(hObject: isize) -> i32;
+    }
+
+    let app_w: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let cmd_str = format!(
+        "\"{}\" serve --data-dir \"{}\"",
+        exe.display(),
+        data_dir.display()
+    );
+    let mut cmd_w: Vec<u16> = std::ffi::OsStr::new(&cmd_str)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<StartupInfoW>() as u32;
+    si.dwFlags = 1; // STARTF_USESHOWWINDOW
+    si.wShowWindow = 0; // SW_HIDE
+    let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
+
+    // bInheritHandles=0 prevents daemon from keeping parent host_exec pipes open
+    let ok = unsafe {
+        CreateProcessW(
+            app_w.as_ptr(),
+            cmd_w.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            DETACHED_FLAGS,
+            std::ptr::null(),
+            std::ptr::null(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "CreateProcessW failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    unsafe {
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+    Ok(pi.dwProcessId)
+}
+
 fn cmd_start(data_dir: &Path) -> Result<(), String> {
     let cfg = load_config(data_dir);
     if setup::check_daemon_alive(cfg.proxy_port).is_some() {
@@ -92,36 +187,42 @@ fn cmd_start(data_dir: &Path) -> Result<(), String> {
     }
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut cmd = Command::new(exe);
-    cmd.arg("serve")
-        .env("PYTB_DATA_DIR", data_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    #[cfg(windows)]
-    cmd.creation_flags(DETACHED_FLAGS);
-
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("spawn pYTB proxy daemon failed: {}", e))?;
-    let _ = fs::write(data_dir.join("proxy.pid"), child.id().to_string());
+    let pid: u32 = {
+        #[cfg(windows)]
+        {
+            spawn_detached_serve(&exe, data_dir)?
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = Command::new(&exe);
+            cmd.arg("serve")
+                .arg("--data-dir")
+                .arg(data_dir)
+                .env("PYTB_DATA_DIR", data_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let child = cmd
+                .spawn()
+                .map_err(|e| format!("spawn pYTB proxy daemon failed: {}", e))?;
+            child.id()
+        }
+    };
+    let _ = fs::write(data_dir.join("proxy.pid"), pid.to_string());
 
     for _ in 0..30 {
         std::thread::sleep(Duration::from_millis(100));
         if setup::check_daemon_alive(cfg.proxy_port).is_some() {
             println!(
                 "[OK] pYTB proxy daemon started (PID {}, port {}).",
-                child.id(),
-                cfg.proxy_port
+                pid, cfg.proxy_port
             );
             return Ok(());
         }
     }
     Err(format!(
         "pYTB proxy spawned (PID {}) but port {} did not become ready within 3s",
-        child.id(),
-        cfg.proxy_port
+        pid, cfg.proxy_port
     ))
 }
 
@@ -158,20 +259,40 @@ fn cmd_status(data_dir: &Path) -> Result<(), String> {
     let pac_status = setup::proxy_status(cfg.proxy_port);
     let stats_opt = setup::check_daemon_alive(cfg.proxy_port);
 
-    println!("=== pYTB-adblock ENGINE STATUS ===");
-    println!("Enabled      : {}", cfg.enabled);
-    println!("Mode         : {}", cfg.mode);
-    println!("Daemon       : {}", if stats_opt.is_some() { format!("RUNNING (127.0.0.1:{})", cfg.proxy_port) } else { "STOPPED".to_string() });
-    println!("Root CA      : {} [{}]", if ca_trusted { "TRUSTED" } else { "UNTRUSTED" }, ca_msg);
-    println!("CA SHA-256   : {}", &ca.fingerprint_sha256_hex()[..32]);
-    println!("System PAC   : {}", pac_status);
-    println!("SponsorBlock : {} ({} categories)", cfg.sponsorblock_enabled, cfg.sponsorblock_categories.len());
-    println!("SSAI Scrub   : {} | Decoy Spoof: {} | Embed Fallback: {}", cfg.sabr_ssai_scrub, cfg.decoy_telemetry_spoof, cfg.embed_fallback_on_lock);
-    println!("Whitelist    : {:?}", cfg.whitelist_channels);
-    println!("Kit Dir      : {}", data_dir.join("kit").display());
-    if let Some(stats_json) = stats_opt {
-        println!("Live Stats   : {}", stats_json.replace('\n', " "));
+    let daemon_txt = if stats_opt.is_some() {
+        format!("RUNNING  (127.0.0.1:{})", cfg.proxy_port)
+    } else {
+        "STOPPED".to_string()
+    };
+    let on_off = |b: bool| if b { "ON" } else { "OFF" };
+
+    println!("pYTB-adblock v1.0.0 -- Engine Status");
+    println!("------------------------------------------------------------");
+    println!("  Engine       {} (mode: {})", if cfg.enabled { "ENABLED" } else { "PAUSED" }, cfg.mode);
+    println!("  Daemon       {}", daemon_txt);
+    println!("  Root CA      {} [{}]", if ca_trusted { "TRUSTED" } else { "UNTRUSTED" }, ca_msg);
+    println!("  System PAC   {}", pac_status);
+    println!("  SponsorBlock {} ({} categories)", on_off(cfg.sponsorblock_enabled), cfg.sponsorblock_categories.len());
+    println!("  Protection   SSAI Scrub: {} | Decoy Spoof: {} | Embed: {}", on_off(cfg.sabr_ssai_scrub), on_off(cfg.decoy_telemetry_spoof), on_off(cfg.embed_fallback_on_lock));
+    if !cfg.whitelist_channels.is_empty() {
+        println!("  Whitelist    {}", cfg.whitelist_channels.join(", "));
     }
+    if let Some(stats_raw) = stats_opt {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&stats_raw) {
+            let g = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+            println!(
+                "  Telemetry    Req: {} | Ads: {} | JSON: {} | HTML: {} | Decoy: {} | SB: {}",
+                g("requests_total"),
+                g("ads_stripped"),
+                g("json_rewritten"),
+                g("html_injected"),
+                g("decoy_spoofed"),
+                g("sponsor_skipped")
+            );
+        }
+    }
+    println!("  Kit Path     {}", data_dir.join("kit").display());
+    println!("------------------------------------------------------------");
     Ok(())
 }
 
@@ -179,19 +300,19 @@ fn cmd_doctor(data_dir: &Path) -> Result<(), String> {
     cmd_status(data_dir)?;
     let cfg = load_config(data_dir);
     let browsers = setup::detect_installed_browsers();
-    println!("=== DETECTED BROWSERS ===");
+    println!("Detected Browsers");
     if browsers.is_empty() {
-        println!("(none detected on standard system paths)");
+        println!("  (none detected on standard paths)");
     } else {
         for b in browsers {
             println!("  - {}", b);
         }
     }
-    println!("=== QUICK BROWSER ENDPOINTS ===");
-    println!("  PAC URL    : http://127.0.0.1:{}/proxy.pac", cfg.proxy_port);
-    println!("  Root CA    : http://127.0.0.1:{}/ca.crt", cfg.proxy_port);
-    println!("  Userscript : http://127.0.0.1:{}/pYTB-adblock.user.js", cfg.proxy_port);
-    println!("  MV3 Folder : {}", data_dir.join("kit").join("ext").display());
+    println!("Local Endpoints");
+    println!("  PAC Script   http://127.0.0.1:{}/proxy.pac", cfg.proxy_port);
+    println!("  Root CA      http://127.0.0.1:{}/ca.crt", cfg.proxy_port);
+    println!("  Userscript   http://127.0.0.1:{}/pYTB-adblock.user.js", cfg.proxy_port);
+    println!("  MV3 Folder   {}", data_dir.join("kit").join("ext").display());
     Ok(())
 }
 
@@ -267,8 +388,20 @@ fn cmd_config(data_dir: &Path, args: &[String]) -> Result<(), String> {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let data_dir = resolve_data_dir();
+    let mut raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let mut override_dir: Option<PathBuf> = None;
+    let mut args = Vec::with_capacity(raw_args.len());
+    let mut i = 0;
+    while i < raw_args.len() {
+        if raw_args[i] == "--data-dir" && i + 1 < raw_args.len() {
+            override_dir = Some(PathBuf::from(&raw_args[i + 1]));
+            i += 2;
+        } else {
+            args.push(std::mem::take(&mut raw_args[i]));
+            i += 1;
+        }
+    }
+    let data_dir = override_dir.unwrap_or_else(resolve_data_dir);
     let _ = fs::create_dir_all(&data_dir);
     let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
 

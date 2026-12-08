@@ -12,6 +12,8 @@ extern "C" {
     #[link_name = "main_w_get_tab_owner"] fn ui_get_tab_owner(tab_idx: i32, buf: *mut u8, max_len: i32) -> i32;
     #[link_name = "main_w_set_tab_cwd"] fn ui_set_tab_cwd(tab_idx: i32, path: *const i8);
     #[link_name = "main_w_get_current_print_tab"] fn ui_get_current_print_tab() -> i32;
+    #[link_name = "main_w_set_tab_status"] fn ui_set_tab_status(owner: *const i8, status_text: *const i8);
+    #[link_name = "main_w_print_info_owner"] fn ui_print_info_owner(owner: *const i8, msg: *const i8);
 }
 
 #[cfg(not(windows))]
@@ -26,6 +28,8 @@ extern "C" {
     #[link_name = "main_l_get_tab_owner"] fn ui_get_tab_owner(tab_idx: i32, buf: *mut u8, max_len: i32) -> i32;
     #[link_name = "main_l_set_tab_cwd"] fn ui_set_tab_cwd(tab_idx: i32, path: *const i8);
     #[link_name = "main_l_get_current_print_tab"] fn ui_get_current_print_tab() -> i32;
+    #[link_name = "main_l_set_tab_status"] fn ui_set_tab_status(owner: *const i8, status_text: *const i8);
+    #[link_name = "main_l_print_info_owner"] fn ui_print_info_owner(owner: *const i8, msg: *const i8);
 }
 
 pub fn set_prompt_visibility(visible: bool) {
@@ -86,4 +90,16 @@ pub fn set_tab_cwd(tab_idx: i32, path: &str) {
 
 pub fn get_current_print_tab() -> i32 {
     unsafe { ui_get_current_print_tab() }
+}
+
+pub fn set_tab_status(owner: &str, status: &str) {
+    if let (Ok(c_owner), Ok(c_status)) = (CString::new(owner), CString::new(status)) {
+        unsafe { ui_set_tab_status(c_owner.as_ptr(), c_status.as_ptr()); }
+    }
+}
+
+pub fn print_info_owner(owner: &str, msg: &str) {
+    if let (Ok(c_owner), Ok(c_msg)) = (CString::new(owner), CString::new(msg)) {
+        unsafe { ui_print_info_owner(c_owner.as_ptr(), c_msg.as_ptr()); }
+    }
 }

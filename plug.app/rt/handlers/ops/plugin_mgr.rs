@@ -15,7 +15,8 @@ use toml;
 use crate::ops::host::{
     print_info, print_error,
     add_tab, set_tab_cwd, set_tab_owner,
-    get_current_print_tab, set_prompt_visibility
+    get_current_print_tab, set_prompt_visibility,
+    set_tab_status, print_info_owner
 };
 use crate::ops::net::http_post_json;
 
@@ -813,14 +814,26 @@ fn load_plugin(wasm_path: &Path, manifest: &Manifest, hash: &str) -> Result<(), 
                         
                         match cmd.spawn() {
                             Ok(mut child) => {
-                                if let Some(stdout) = child.stdout.take() {
-                                    let reader = BufReader::new(stdout);
-                                    for line in reader.lines().flatten() { print_info(&line); }
-                                }
-                                if let Some(stderr) = child.stderr.take() {
-                                    let reader = BufReader::new(stderr);
-                                    for line in reader.lines().flatten() { print_error(&format!("[STDERR] {}", line)); }
-                                }
+                                let stdout_opt = child.stdout.take();
+                                let stderr_opt = child.stderr.take();
+                                std::thread::scope(|s| {
+                                    if let Some(stdout) = stdout_opt {
+                                        s.spawn(move || {
+                                            let reader = BufReader::new(stdout);
+                                            for line in reader.lines().flatten() {
+                                                print_info(&line);
+                                            }
+                                        });
+                                    }
+                                    if let Some(stderr) = stderr_opt {
+                                        s.spawn(move || {
+                                            let reader = BufReader::new(stderr);
+                                            for line in reader.lines().flatten() {
+                                                print_error(&format!("[STDERR] {}", line));
+                                            }
+                                        });
+                                    }
+                                });
                                 let _ = child.wait();
                             }
                             Err(e) => {
@@ -1567,6 +1580,153 @@ fn dispatch_call_plugin_entry(plugin: &mut Plugin) -> bool {
     false
 }
 
+static PYTB_MONITOR_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn pytb_configured_port() -> u16 {
+    let data_dir = if let Ok(custom) = std::env::var("PYTB_DATA_DIR") {
+        if !custom.trim().is_empty() {
+            PathBuf::from(custom)
+        } else {
+            PathBuf::new()
+        }
+    } else if let Some(root_data) = crate::ops::utils::get_data_dir() {
+        root_data.join("pYTB").join("pYTB-adblock")
+    } else {
+        PathBuf::new()
+    };
+    if !data_dir.as_os_str().is_empty() {
+        if let Ok(raw) = fs::read_to_string(data_dir.join("config.json")) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(p) = v.get("proxy_port").and_then(|x| x.as_u64()) {
+                    if (1..=65535).contains(&p) {
+                        return p as u16;
+                    }
+                }
+            }
+        }
+    }
+    8787
+}
+
+fn poll_pytb_live_json(port: u16) -> Option<serde_json::Value> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let req = format!(
+        "GET /live.json HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        port
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    let (_, body) = resp.split_once("\r\n\r\n")?;
+    serde_json::from_str::<serde_json::Value>(body.trim()).ok()
+}
+
+fn ensure_pytb_live_monitor() {
+    use std::sync::atomic::Ordering;
+    if PYTB_MONITOR_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        struct ResetFlag;
+        impl Drop for ResetFlag {
+            fn drop(&mut self) {
+                PYTB_MONITOR_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _reset = ResetFlag;
+
+        let mut last_banner = String::new();
+        let mut prev_ads: Option<u64> = None;
+        let mut prev_sb: Option<u64> = None;
+
+        // give host_add_tab time to commit new tab before first banner push
+        std::thread::sleep(std::time::Duration::from_millis(120));
+
+        loop {
+            let loaded = {
+                let plugins = PLUGINS.lock().unwrap();
+                plugins.iter().any(|p| p.name == "pYTB-adblock")
+            };
+            if !loaded {
+                break;
+            }
+
+            let port = pytb_configured_port();
+            if let Some(v) = poll_pytb_live_json(port) {
+                let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
+                let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("wire+js");
+                let sb_on = v.get("sponsorblock_enabled").and_then(|x| x.as_bool()).unwrap_or(true);
+                let reqs = v.get("requests_total").and_then(|x| x.as_u64()).unwrap_or(0);
+                let ads = v.get("ads_stripped").and_then(|x| x.as_u64()).unwrap_or(0);
+                let json_c = v.get("json_rewritten").and_then(|x| x.as_u64()).unwrap_or(0);
+                let html_c = v.get("html_injected").and_then(|x| x.as_u64()).unwrap_or(0);
+                let decoy = v.get("decoy_spoofed").and_then(|x| x.as_u64()).unwrap_or(0);
+                let sb = v.get("sponsor_skipped").and_then(|x| x.as_u64()).unwrap_or(0);
+
+                let state_tag = if enabled { "ONLINE" } else { "PAUSED" };
+                let banner = format!(
+                    "pYTB-adblock v1.0.0  ● {}  (127.0.0.1:{})  │  Mode: {}  │  SB: {}\nAds Blocked: {}  │  JSON: {}  │  HTML: {}  │  Decoys: {}  │  SB Skips: {}  │  Req: {}",
+                    state_tag,
+                    port,
+                    mode,
+                    if sb_on { "ON" } else { "OFF" },
+                    ads,
+                    json_c,
+                    html_c,
+                    decoy,
+                    sb,
+                    reqs
+                );
+                if banner != last_banner {
+                    set_tab_status("pYTB-adblock", &banner);
+                    last_banner = banner;
+                }
+
+                if let (Some(pa), Some(ps)) = (prev_ads, prev_sb) {
+                    let da = ads.saturating_sub(pa);
+                    let ds = sb.saturating_sub(ps);
+                    if da > 0 || ds > 0 {
+                        print_info_owner(
+                            "pYTB-adblock",
+                            &format!(
+                                "[LIVE] +{} Ads / +{} SB Skipped  (Total: {} Ads, {} SB, {} Req)",
+                                da, ds, ads, sb, reqs
+                            ),
+                        );
+                    }
+                }
+                prev_ads = Some(ads);
+                prev_sb = Some(sb);
+            } else {
+                prev_ads = None;
+                prev_sb = None;
+                let banner = format!(
+                    "pYTB-adblock v1.0.0  ● OFFLINE  (port {})  │  Run 'setup' or 'start' to activate\nTelemetry stream waiting for local proxy daemon...",
+                    port
+                );
+                if banner != last_banner {
+                    set_tab_status("pYTB-adblock", &banner);
+                    last_banner = banner;
+                }
+            }
+
+            std::thread::sleep(std::time::Duration::from_millis(800));
+        }
+    });
+}
+
 pub fn dispatch_plugin_cmd(cmd: &str, args: &str) -> bool {
     let args_str = args.to_string();
     let cmd_str = cmd.to_string();
@@ -1577,10 +1737,21 @@ pub fn dispatch_plugin_cmd(cmd: &str, args: &str) -> bool {
         }
     }
 
+    if cmd_str == "pYTB-adblock" {
+        ensure_pytb_live_monitor();
+    }
+
     let exec_lock = plugin_exec_lock(&cmd_str);
     set_prompt_visibility(false);
 
     POOL.execute(move || {
+        struct PromptUnlockGuard;
+        impl Drop for PromptUnlockGuard {
+            fn drop(&mut self) {
+                set_prompt_visibility(true);
+            }
+        }
+        let _unlock_guard = PromptUnlockGuard;
         let _guard = exec_lock.lock().unwrap();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let start_time = std::time::Instant::now();
@@ -1608,7 +1779,6 @@ pub fn dispatch_plugin_cmd(cmd: &str, args: &str) -> bool {
         if let Err(e) = res {
             print_error(&format!("[RUST PANIC] Plugin task failed! {:?}", e));
         }
-        set_prompt_visibility(true);
     });
     true
 }

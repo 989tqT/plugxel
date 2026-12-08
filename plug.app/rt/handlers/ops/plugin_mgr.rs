@@ -1646,7 +1646,7 @@ fn pytb_read_config() -> PytbLocalConfig {
     cfg
 }
 
-fn poll_pytb_live_json(port: u16) -> Option<serde_json::Value> {
+fn fetch_pytb_json(port: u16, path: &str) -> Option<serde_json::Value> {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
@@ -1656,14 +1656,21 @@ fn poll_pytb_live_json(port: u16) -> Option<serde_json::Value> {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
     let req = format!(
-        "GET /live.json HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
-        port
+        "GET {} HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        path, port
     );
     stream.write_all(req.as_bytes()).ok()?;
     let mut resp = String::new();
     let _ = stream.read_to_string(&mut resp);
-    let (_, body) = resp.split_once("\r\n\r\n")?;
+    let (head, body) = resp.split_once("\r\n\r\n")?;
+    if !head.lines().next().unwrap_or("").contains(" 200 ") {
+        return None;
+    }
     serde_json::from_str::<serde_json::Value>(body.trim()).ok()
+}
+
+fn poll_pytb_live_json(port: u16) -> Option<serde_json::Value> {
+    fetch_pytb_json(port, "/live.json").or_else(|| fetch_pytb_json(port, "/stats.json"))
 }
 
 fn ensure_pytb_live_monitor() {

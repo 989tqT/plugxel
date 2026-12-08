@@ -32,6 +32,7 @@
 
 ### Fixed
 
+- Fixed stale/orphaned `proxy` daemon handling across `proxy/src/main.rs` (`cmd_stop` listener PID lookup via `netstat`/`lsof` when `proxy.pid` is absent, `cmd_start` build-tag version check replacing outdated daemons) and added `/stats.json` fallback in `poll_pytb_live_json` (`plugin_mgr.rs`) so metrics never display frozen zeros while a proxy is active.
 - Fixed critical Windows GUI freeze and `0xc0000005` / `0xc000041d` crash when opening multi-tab plugin views (e.g., `/pYTB-adblock`): consolidated duplicate `TabState` / `DisplayLine` definitions across `main_w.cpp`, `caret_.cpp`, `selection_.cpp`, `clipb_.cpp`, and `u_prmt.cpp` into shared header [tab_state.hpp](plug.app/cmn/inc/sys/api/windows/tab_state.hpp) (eliminating struct ABI size mismatch on Tab 2+), removed the `status_banner` overlay panel and `caret_wndproc` `g_mutex`-across-`CallWindowProc` click deadlock, synchronized `main_w_add_tab` before ownership/banner writes, and locked `g_mutex` in `main_w_set_tab_cwd` and `render()` prompt snapshots.
 - Fixed UI prompt lockup after running `setup` / plugin commands (`PromptUnlockGuard` RAII unlock across panics/early-returns + scoped `std::thread::scope` join for live telemetry reader in `plugin_mgr.rs`).
 - Cleared stale `%TEMP%\pluglists.json` and `%TEMP%\pluglists.json.minisig` caches before and after `/plug*` checks in `c_plug/check/mod.rs`, and copied sibling `.json.minisig` files during offline fallback.

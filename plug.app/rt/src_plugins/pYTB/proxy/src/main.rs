@@ -176,14 +176,107 @@ fn spawn_detached_serve(exe: &Path, data_dir: &Path) -> Result<u32, String> {
     Ok(pi.dwProcessId)
 }
 
+const PROXY_BUILD_TAG: &str = "2026-12-08-live-no-badge";
+
+fn fetch_live_build_tag(port: u16) -> Option<String> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = s.set_write_timeout(Some(Duration::from_millis(250)));
+    let req = format!(
+        "GET /live.json HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        port
+    );
+    s.write_all(req.as_bytes()).ok()?;
+    let mut resp = String::new();
+    let _ = s.read_to_string(&mut resp);
+    let (head, body) = resp.split_once("\r\n\r\n")?;
+    if !head.lines().next().unwrap_or("").contains(" 200 ") {
+        return None;
+    }
+    let v = serde_json::from_str::<serde_json::Value>(body.trim()).ok()?;
+    v.get("build_tag").and_then(|x| x.as_str()).map(|x| x.to_string())
+}
+
+#[cfg(windows)]
+fn find_listener_pid_on_port(port: u16) -> Option<u32> {
+    let mut cmd = Command::new("netstat");
+    cmd.args(["-ano", "-p", "tcp"]).creation_flags(0x08000000);
+    let out = cmd.output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let target_lo = format!("127.0.0.1:{}", port);
+    let target_any = format!("0.0.0.0:{}", port);
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 5
+            && parts[0].eq_ignore_ascii_case("TCP")
+            && (parts[1] == target_lo || parts[1] == target_any)
+            && parts[3].eq_ignore_ascii_case("LISTENING")
+        {
+            if let Ok(pid) = parts[4].parse::<u32>() {
+                if pid > 0 && pid != std::process::id() {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn find_listener_pid_on_port(port: u16) -> Option<u32> {
+    if let Ok(out) = Command::new("lsof")
+        .args(["-t", "-i", &format!("TCP:127.0.0.1:{}", port), "-sTCP:LISTEN"])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Ok(pid) = line.trim().parse::<u32>() {
+                if pid > 0 && pid != std::process::id() {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn terminate_pid(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(0x08000000)
+            .status()
+            .map_or(false, |s| s.success())
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .map_or(false, |s| s.success())
+    }
+}
+
 fn cmd_start(data_dir: &Path) -> Result<(), String> {
     let cfg = load_config(data_dir);
     if setup::check_daemon_alive(cfg.proxy_port).is_some() {
+        if fetch_live_build_tag(cfg.proxy_port).as_deref() == Some(PROXY_BUILD_TAG) {
+            println!(
+                "[OK] pYTB proxy daemon already running on 127.0.0.1:{}",
+                cfg.proxy_port
+            );
+            return Ok(());
+        }
         println!(
-            "[OK] pYTB proxy daemon already running on 127.0.0.1:{}",
+            "[INFO] Replacing outdated proxy daemon on 127.0.0.1:{}...",
             cfg.proxy_port
         );
-        return Ok(());
+        let _ = cmd_stop(data_dir);
+        std::thread::sleep(Duration::from_millis(150));
     }
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -227,27 +320,35 @@ fn cmd_start(data_dir: &Path) -> Result<(), String> {
 }
 
 fn cmd_stop(data_dir: &Path) -> Result<(), String> {
+    let cfg = load_config(data_dir);
     let pid_path = data_dir.join("proxy.pid");
-    if !pid_path.exists() {
-        println!("[INFO] No proxy.pid found.");
-        return Ok(());
-    }
-    let pid_str = fs::read_to_string(&pid_path).unwrap_or_default().trim().to_string();
-    if !pid_str.is_empty() {
-        #[cfg(windows)]
-        {
-            let _ = Command::new("taskkill")
-                .args(["/PID", &pid_str, "/T", "/F"])
-                .creation_flags(0x08000000)
-                .status();
+    let mut stopped_any = false;
+    if pid_path.exists() {
+        let pid_str = fs::read_to_string(&pid_path).unwrap_or_default().trim().to_string();
+        if let Ok(pid) = pid_str.parse::<u32>() {
+            if terminate_pid(pid) {
+                stopped_any = true;
+                println!("[OK] Stopped pYTB proxy daemon (PID {}).", pid);
+            }
         }
-        #[cfg(not(windows))]
-        {
-            let _ = Command::new("kill").args(["-TERM", &pid_str]).status();
+        let _ = fs::remove_file(&pid_path);
+    }
+    if setup::check_daemon_alive(cfg.proxy_port).is_some() {
+        if let Some(pid) = find_listener_pid_on_port(cfg.proxy_port) {
+            if terminate_pid(pid) {
+                stopped_any = true;
+                println!("[OK] Stopped orphaned pYTB proxy daemon (PID {}).", pid);
+            } else {
+                return Err(format!(
+                    "Failed to terminate orphaned proxy PID {} on port {} (elevation required).",
+                    pid, cfg.proxy_port
+                ));
+            }
         }
     }
-    let _ = fs::remove_file(&pid_path);
-    println!("[OK] Stopped pYTB proxy daemon (PID {}).", pid_str);
+    if !stopped_any {
+        println!("[INFO] No running pYTB proxy daemon.");
+    }
     Ok(())
 }
 

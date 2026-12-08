@@ -259,6 +259,7 @@ fn handle_local_http_endpoint(
             let snap = state.stats.snapshot();
             let live = serde_json::json!({
                 "running": true,
+                "build_tag": "2026-12-08-live-no-badge",
                 "enabled": cfg.enabled,
                 "mode": cfg.mode,
                 "sponsorblock_enabled": cfg.sponsorblock_enabled,

@@ -4,6 +4,7 @@ use crate::ops::cmds::c_plug::check::{
     compare_versions, enforce_https, is_loopback_registry, resolve_registry_url,
     verify_registry_bytes, CloudPlugin, CloudRepo,
 };
+use crate::ops::cmds::SESSION_PLUGINS;
 use crate::ops::host::{print_error, print_info};
 use crate::ops::utils::{get_plugins_dir, get_plugxel_root_dir, rand_hash, write_atomic};
 use once_cell::sync::Lazy;
@@ -1388,10 +1389,26 @@ pub fn init_and_spawn_watcher() {
     });
 }
 
-fn find_cloud_plugin<'a>(repo: &'a CloudRepo, name: &str) -> Option<&'a CloudPlugin> {
+fn resolve_plugin_identifier(input: &str) -> String {
+    let trimmed = input.trim();
+    if let Ok(sess) = SESSION_PLUGINS.lock() {
+        if let Some((name, _, _)) = sess.get(trimmed) {
+            return name.clone();
+        }
+    }
+    for (name, sess_hash, _, _) in crate::ops::plugin_mgr::get_loaded_plugins_full() {
+        if sess_hash == trimmed || name.eq_ignore_ascii_case(trimmed) {
+            return name;
+        }
+    }
+    trimmed.to_string()
+}
+
+fn find_cloud_plugin<'a>(repo: &'a CloudRepo, name_or_hash: &str) -> Option<&'a CloudPlugin> {
+    let resolved = resolve_plugin_identifier(name_or_hash);
     repo.plugins
         .iter()
-        .find(|p| p.name.eq_ignore_ascii_case(name))
+        .find(|p| p.name.eq_ignore_ascii_case(&resolved))
 }
 
 pub fn cleanup_superseded_plugin_files(plugin_name: &str, keep_session_hash: &str) {
@@ -1491,11 +1508,13 @@ pub fn cmd_plug_update(sub_args: &str) -> i32 {
         .strip_prefix("restore ")
         .or_else(|| arg.strip_prefix("RESTORE "))
     {
-        let name = target.trim();
-        if name.is_empty() {
-            print_error("Usage: /plug update restore <plugin>");
+        let raw_name = target.trim();
+        if raw_name.is_empty() {
+            print_error("Usage: /plug update restore <plugin|hash>");
             return -1;
         }
+        let resolved_name = resolve_plugin_identifier(raw_name);
+        let name = resolved_name.as_str();
         let Some(plugins_dir) = get_plugins_dir() else {
             print_error("Failed to resolve plugins directory.");
             return -1;
@@ -1534,11 +1553,13 @@ pub fn cmd_plug_update(sub_args: &str) -> i32 {
         .strip_prefix("purge ")
         .or_else(|| arg.strip_prefix("PURGE "))
     {
-        let name = target.trim();
-        if name.is_empty() {
-            print_error("Usage: /plug update purge <plugin>");
+        let raw_name = target.trim();
+        if raw_name.is_empty() {
+            print_error("Usage: /plug update purge <plugin|hash>");
             return -1;
         }
+        let resolved_name = resolve_plugin_identifier(raw_name);
+        let name = resolved_name.as_str();
         let Some(plugins_dir) = get_plugins_dir() else {
             print_error("Failed to resolve plugins directory.");
             return -1;
@@ -1875,5 +1896,22 @@ mod tests {
         // 2026-12-09T00:00:00Z = 1796774400
         let parsed = parse_http_date_epoch("Wed, 09 Dec 2026 00:00:00 GMT");
         assert_eq!(parsed, Some(1_796_774_400));
+    }
+
+    #[test]
+    fn test_resolve_plugin_identifier_by_session_hash() {
+        {
+            let mut sess = SESSION_PLUGINS.lock().unwrap();
+            sess.insert(
+                "deadbeef1234pYTB".to_string(),
+                ("pYTB-adblock".to_string(), "sha".to_string(), None),
+            );
+        }
+        assert_eq!(resolve_plugin_identifier("deadbeef1234pYTB"), "pYTB-adblock");
+        assert_eq!(resolve_plugin_identifier("pYTB-adblock"), "pYTB-adblock");
+        {
+            let mut sess = SESSION_PLUGINS.lock().unwrap();
+            sess.remove("deadbeef1234pYTB");
+        }
     }
 }

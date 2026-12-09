@@ -16,7 +16,7 @@ pub fn c_plug(args: *const i8) -> i32 {
     };
 
     if hash.is_empty() {
-        print_error("Usage: /plug [hash | update [name|status]]");
+        print_error("Usage: /plug [hash | update [name|hash|status|quarantine|restore|purge]]");
         return -1;
     }
 

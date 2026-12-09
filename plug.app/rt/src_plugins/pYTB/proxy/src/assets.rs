@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PytbConfig {
     pub enabled: bool,
     pub mode: String, // "wire+js" | "hybrid" | "userscript" | "embed"

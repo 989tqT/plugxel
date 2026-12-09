@@ -2,6 +2,7 @@
 
 mod assets;
 mod ca;
+mod history;
 mod http;
 mod mitm;
 mod sanitizer;
@@ -9,6 +10,7 @@ mod setup;
 
 use assets::{export_browser_kit, PytbConfig};
 use ca::CaAuthority;
+use history::HostWatchTarget;
 use mitm::{run_proxy_server, ProxyState};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -68,7 +70,7 @@ fn save_config(data_dir: &Path, cfg: &PytbConfig) -> Result<(), String> {
     fs::write(&cfg_path, raw.as_bytes()).map_err(|e| format!("write config.json failed: {}", e))
 }
 
-fn cmd_serve(data_dir: &Path) -> Result<(), String> {
+fn cmd_serve(data_dir: &Path, watch: Option<HostWatchTarget>) -> Result<(), String> {
     ca::ensure_crypto_provider();
     let cfg = load_config(data_dir);
     let port = cfg.proxy_port;
@@ -78,13 +80,29 @@ fn cmd_serve(data_dir: &Path) -> Result<(), String> {
 
     let pid_path = data_dir.join("proxy.pid");
     let _ = fs::write(&pid_path, std::process::id().to_string());
+    history::write_watch_meta(data_dir, watch);
+    history::record_session_started(data_dir);
+    history::append_event(
+        data_dir,
+        "INFO",
+        "DAEMON_START",
+        &format!("pYTB proxy listening on 127.0.0.1:{} (PID {})", port, std::process::id()),
+        &watch
+            .map(|w| format!("mode={} watch_pid={}", cfg.mode, w.pid))
+            .unwrap_or_else(|| format!("mode={} watch=none", cfg.mode)),
+    );
 
-    let state = ProxyState::new(ca, cfg);
+    let state = ProxyState::new(ca, cfg, Some(data_dir.to_path_buf()));
+    history::spawn_host_exit_watchdog(data_dir.to_path_buf(), watch, Arc::clone(&state));
     run_proxy_server(state, port)
 }
 
 #[cfg(windows)]
-fn spawn_detached_serve(exe: &Path, data_dir: &Path) -> Result<u32, String> {
+fn spawn_detached_serve(
+    exe: &Path,
+    data_dir: &Path,
+    watch: Option<HostWatchTarget>,
+) -> Result<u32, String> {
     use std::os::windows::ffi::OsStrExt;
     #[repr(C)]
     #[allow(non_snake_case)]
@@ -111,8 +129,8 @@ fn spawn_detached_serve(exe: &Path, data_dir: &Path) -> Result<u32, String> {
     #[repr(C)]
     #[allow(non_snake_case)]
     struct ProcessInformation {
-        hProcess: isize,
-        hThread: isize,
+        hProcess: *mut std::ffi::c_void,
+        hThread: *mut std::ffi::c_void,
         dwProcessId: u32,
         dwThreadId: u32,
     }
@@ -129,14 +147,19 @@ fn spawn_detached_serve(exe: &Path, data_dir: &Path) -> Result<u32, String> {
             lpStartupInfo: *const StartupInfoW,
             lpProcessInformation: *mut ProcessInformation,
         ) -> i32;
-        fn CloseHandle(hObject: isize) -> i32;
+        fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
     }
 
     let app_w: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let watch_args = match watch {
+        Some(w) => format!(" --watch-pid {} --watch-ctime {}", w.pid, w.ctime),
+        None => String::new(),
+    };
     let cmd_str = format!(
-        "\"{}\" serve --data-dir \"{}\"",
+        "\"{}\" serve --data-dir \"{}\"{}",
         exe.display(),
-        data_dir.display()
+        data_dir.display(),
+        watch_args
     );
     let mut cmd_w: Vec<u16> = std::ffi::OsStr::new(&cmd_str)
         .encode_wide()
@@ -176,7 +199,7 @@ fn spawn_detached_serve(exe: &Path, data_dir: &Path) -> Result<u32, String> {
     Ok(pi.dwProcessId)
 }
 
-const PROXY_BUILD_TAG: &str = "2026-12-08-live-no-badge";
+const PROXY_BUILD_TAG: &str = "2026-12-09-watchdog-logs";
 
 fn fetch_live_build_tag(port: u16) -> Option<String> {
     use std::io::{Read, Write};
@@ -261,10 +284,13 @@ fn terminate_pid(pid: u32) -> bool {
     }
 }
 
-fn cmd_start(data_dir: &Path) -> Result<(), String> {
+fn cmd_start(data_dir: &Path, explicit_watch: Option<HostWatchTarget>) -> Result<(), String> {
+    let watch = explicit_watch.or_else(history::detect_host_plugxel_target);
     let cfg = load_config(data_dir);
     if setup::check_daemon_alive(cfg.proxy_port).is_some() {
-        if fetch_live_build_tag(cfg.proxy_port).as_deref() == Some(PROXY_BUILD_TAG) {
+        let same_tag = fetch_live_build_tag(cfg.proxy_port).as_deref() == Some(PROXY_BUILD_TAG);
+        let same_watch = watch.map(|w| w.pid) == history::read_watch_meta(data_dir).map(|w| w.pid);
+        if same_tag && same_watch {
             println!(
                 "[OK] pYTB proxy daemon already running on 127.0.0.1:{}",
                 cfg.proxy_port
@@ -272,10 +298,10 @@ fn cmd_start(data_dir: &Path) -> Result<(), String> {
             return Ok(());
         }
         println!(
-            "[INFO] Replacing outdated proxy daemon on 127.0.0.1:{}...",
+            "[INFO] Replacing outdated/unwatched proxy daemon on 127.0.0.1:{}...",
             cfg.proxy_port
         );
-        let _ = cmd_stop(data_dir);
+        cmd_stop(data_dir)?;
         std::thread::sleep(Duration::from_millis(150));
     }
 
@@ -283,15 +309,21 @@ fn cmd_start(data_dir: &Path) -> Result<(), String> {
     let pid: u32 = {
         #[cfg(windows)]
         {
-            spawn_detached_serve(&exe, data_dir)?
+            spawn_detached_serve(&exe, data_dir, watch)?
         }
         #[cfg(not(windows))]
         {
             let mut cmd = Command::new(&exe);
             cmd.arg("serve")
                 .arg("--data-dir")
-                .arg(data_dir)
-                .env("PYTB_DATA_DIR", data_dir)
+                .arg(data_dir);
+            if let Some(w) = watch {
+                cmd.arg("--watch-pid")
+                    .arg(w.pid.to_string())
+                    .arg("--watch-ctime")
+                    .arg(w.ctime.to_string());
+            }
+            cmd.env("PYTB_DATA_DIR", data_dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
@@ -328,6 +360,13 @@ fn cmd_stop(data_dir: &Path) -> Result<(), String> {
         if let Ok(pid) = pid_str.parse::<u32>() {
             if terminate_pid(pid) {
                 stopped_any = true;
+                history::append_event(
+                    data_dir,
+                    "INFO",
+                    "DAEMON_STOP",
+                    &format!("Stopped pYTB proxy daemon (PID {})", pid),
+                    "",
+                );
                 println!("[OK] Stopped pYTB proxy daemon (PID {}).", pid);
             }
         }
@@ -337,6 +376,13 @@ fn cmd_stop(data_dir: &Path) -> Result<(), String> {
         if let Some(pid) = find_listener_pid_on_port(cfg.proxy_port) {
             if terminate_pid(pid) {
                 stopped_any = true;
+                history::append_event(
+                    data_dir,
+                    "INFO",
+                    "ORPHAN_STOP",
+                    &format!("Stopped orphaned proxy daemon (PID {})", pid),
+                    &format!("port={}", cfg.proxy_port),
+                );
                 println!("[OK] Stopped orphaned pYTB proxy daemon (PID {}).", pid);
             } else {
                 return Err(format!(
@@ -346,6 +392,7 @@ fn cmd_stop(data_dir: &Path) -> Result<(), String> {
             }
         }
     }
+    history::write_watch_meta(data_dir, None);
     if !stopped_any {
         println!("[INFO] No running pYTB proxy daemon.");
     }
@@ -480,10 +527,17 @@ fn cmd_config(data_dir: &Path, args: &[String]) -> Result<(), String> {
     }
     save_config(data_dir, &cfg)?;
     let _ = export_browser_kit(&data_dir.join("kit"), &cfg);
+    history::append_event(
+        data_dir,
+        "INFO",
+        "CONFIG",
+        &format!("Updated config ({})", args.join(" ")),
+        &format!("mode={} sb={} sabr={} spoof={}", cfg.mode, cfg.sponsorblock_enabled, cfg.sabr_ssai_scrub, cfg.decoy_telemetry_spoof),
+    );
     println!("[OK] Updated config.json & regenerated browser kit.");
     if setup::check_daemon_alive(cfg.proxy_port).is_some() {
         let _ = cmd_stop(data_dir);
-        let _ = cmd_start(data_dir);
+        let _ = cmd_start(data_dir, None);
     }
     Ok(())
 }
@@ -491,28 +545,41 @@ fn cmd_config(data_dir: &Path, args: &[String]) -> Result<(), String> {
 fn main() {
     let mut raw_args: Vec<String> = std::env::args().skip(1).collect();
     let mut override_dir: Option<PathBuf> = None;
+    let mut watch_pid: Option<u32> = None;
+    let mut watch_ctime: Option<u64> = None;
     let mut args = Vec::with_capacity(raw_args.len());
     let mut i = 0;
     while i < raw_args.len() {
         if raw_args[i] == "--data-dir" && i + 1 < raw_args.len() {
             override_dir = Some(PathBuf::from(&raw_args[i + 1]));
             i += 2;
+        } else if raw_args[i] == "--watch-pid" && i + 1 < raw_args.len() {
+            watch_pid = raw_args[i + 1].parse::<u32>().ok();
+            i += 2;
+        } else if raw_args[i] == "--watch-ctime" && i + 1 < raw_args.len() {
+            watch_ctime = raw_args[i + 1].parse::<u64>().ok();
+            i += 2;
         } else {
             args.push(std::mem::take(&mut raw_args[i]));
             i += 1;
         }
     }
+    let explicit_watch = watch_pid.map(|pid| HostWatchTarget {
+        pid,
+        ctime: watch_ctime.unwrap_or_else(|| history::query_pid_ctime(pid)),
+    });
     let data_dir = override_dir.unwrap_or_else(resolve_data_dir);
     let _ = fs::create_dir_all(&data_dir);
     let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
 
     let res: Result<(), String> = match sub {
-        "serve" => cmd_serve(&data_dir),
-        "start" => cmd_start(&data_dir),
+        "serve" => cmd_serve(&data_dir, explicit_watch),
+        "start" => cmd_start(&data_dir, explicit_watch),
         "stop" => cmd_stop(&data_dir),
-        "restart" => cmd_stop(&data_dir).and_then(|_| cmd_start(&data_dir)),
+        "restart" => cmd_stop(&data_dir).and_then(|_| cmd_start(&data_dir, explicit_watch)),
         "status" => cmd_status(&data_dir),
         "doctor" => cmd_doctor(&data_dir),
+        "logs" | "log" | "history" => history::cmd_logs(&data_dir, &args[1..]),
         "setup" => {
             ca::ensure_crypto_provider();
             let cfg = load_config(&data_dir);
@@ -520,16 +587,23 @@ fn main() {
             match ca {
                 Ok(auth) => {
                     match setup::ca_install(&data_dir.join("ca"), &auth) {
-                        Ok(msg) => println!("[CA] {}", msg),
-                        Err(e) => eprintln!("[CA-WARN] {}", e),
+                        Ok(msg) => {
+                            history::append_event(&data_dir, "INFO", "CA_INSTALL", "Root CA installed/verified", "");
+                            println!("[CA] {}", msg);
+                        }
+                        Err(e) => {
+                            history::append_event(&data_dir, "WARN", "CA_WARN", "Root CA install warning", &e);
+                            eprintln!("[CA-WARN] {}", e);
+                        }
                     }
                     if let Err(e) = export_browser_kit(&data_dir.join("kit"), &cfg) {
                         eprintln!("[KIT-WARN] {}", e);
                     } else {
                         println!("[KIT] Exported MV3 & Userscript to {}", data_dir.join("kit").display());
                     }
-                    cmd_start(&data_dir).and_then(|_| {
+                    cmd_start(&data_dir, explicit_watch).and_then(|_| {
                         let msg = setup::proxy_on(cfg.proxy_port)?;
+                        history::append_event(&data_dir, "INFO", "SETUP", "pYTB setup complete & PAC enabled", &format!("port={}", cfg.proxy_port));
                         println!("[PAC] {}", msg);
                         Ok(())
                     })
@@ -540,6 +614,7 @@ fn main() {
         "off" => {
             let pac_res = setup::proxy_off();
             if let Ok(m) = pac_res {
+                history::append_event(&data_dir, "INFO", "PAC_OFF", "System PAC disabled", "");
                 println!("[PAC] {}", m);
             }
             cmd_stop(&data_dir)
@@ -548,9 +623,15 @@ fn main() {
             ca::ensure_crypto_provider();
             CaAuthority::load_or_create(&data_dir.join("ca"))
                 .and_then(|ca| setup::ca_install(&data_dir.join("ca"), &ca))
-                .map(|m| println!("[CA] {}", m))
+                .map(|m| {
+                    history::append_event(&data_dir, "INFO", "CA_INSTALL", "Manual CA install succeeded", "");
+                    println!("[CA] {}", m);
+                })
         }
-        "ca-uninstall" => setup::ca_uninstall().map(|m| println!("[CA] {}", m)),
+        "ca-uninstall" => setup::ca_uninstall().map(|m| {
+            history::append_event(&data_dir, "INFO", "CA_UNINSTALL", "Root CA removed", "");
+            println!("[CA] {}", m);
+        }),
         "ca-status" => {
             ca::ensure_crypto_provider();
             CaAuthority::load_or_create(&data_dir.join("ca")).map(|ca| {
@@ -560,9 +641,15 @@ fn main() {
         }
         "proxy-on" => {
             let cfg = load_config(&data_dir);
-            setup::proxy_on(cfg.proxy_port).map(|m| println!("[PAC] {}", m))
+            setup::proxy_on(cfg.proxy_port).map(|m| {
+                history::append_event(&data_dir, "INFO", "PAC_ON", "System PAC enabled", &format!("port={}", cfg.proxy_port));
+                println!("[PAC] {}", m);
+            })
         }
-        "proxy-off" => setup::proxy_off().map(|m| println!("[PAC] {}", m)),
+        "proxy-off" => setup::proxy_off().map(|m| {
+            history::append_event(&data_dir, "INFO", "PAC_OFF", "System PAC disabled", "");
+            println!("[PAC] {}", m);
+        }),
         "export-kit" => {
             let cfg = load_config(&data_dir);
             let out_dir = args
@@ -570,17 +657,19 @@ fn main() {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| data_dir.join("kit"));
             export_browser_kit(&out_dir, &cfg).map(|_| {
+                history::append_event(&data_dir, "INFO", "KIT_EXPORT", "Exported browser kit", &out_dir.display().to_string());
                 println!("[KIT] Exported MV3 ext & Userscript to {}", out_dir.display());
             })
         }
         "config" => cmd_config(&data_dir, &args[1..]),
         _ => {
-            println!("Usage: proxy <setup|off|start|stop|restart|serve|status|doctor|ca-install|ca-uninstall|ca-status|proxy-on|proxy-off|export-kit|config>");
+            println!("Usage: proxy <setup|off|start|stop|restart|serve|status|doctor|logs|ca-install|ca-uninstall|ca-status|proxy-on|proxy-off|export-kit|config>");
             Ok(())
         }
     };
 
     if let Err(e) = res {
+        history::append_event(&data_dir, "ERROR", &format!("CMD_{}", sub.to_ascii_uppercase()), "Command failed", &e);
         eprintln!("[ERROR] {}", e);
         std::process::exit(1);
     }

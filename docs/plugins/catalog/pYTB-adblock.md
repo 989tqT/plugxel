@@ -17,7 +17,8 @@
   - `host_get_platform` — selects `"proxy.exe"` (Windows) vs `"proxy"` (Linux).
   - `fs_scoped` — writes command breadcrumbs to `/data/pYTB_adblock_last_cmd.log` inside the plugin's WASI `/data` preopen.
 - **Trust Tier**: Pinned via compile-time `TRUSTED_PLUGIN_HASHES` (`plug.app/rt/pYTB_adblock_hash.txt`).
-- **Persistent State Directory**: `%SystemDrive%\.plugxel\data\pYTB\pYTB-adblock\` on Windows or `$HOME/.plugxel/data/pYTB/pYTB-adblock/` on Linux (overridable via `PYTB_DATA_DIR`), storing `config.json`, `proxy.pid`, `ca/root.crt`, `ca/root.key`, and exported browser `kit/` files.
+- **Persistent State Directory**: `%SystemDrive%\.plugxel\data\pYTB\pYTB-adblock\` on Windows or `$HOME/.plugxel/data/pYTB/pYTB-adblock/` on Linux (overridable via `PYTB_DATA_DIR`), storing `config.json`, `proxy.pid`, `host_watch.txt`, `logs/events.jsonl`, `logs/totals.json`, `ca/root.crt`, `ca/root.key`, and exported browser `kit/` files.
+- **Auto-Shutdown Watchdog**: When `setup` or `start` runs under Plugxel, `proxy` records the host `plugxel` PID + creation time (`WaitForSingleObject` on Windows, `/proc/<pid>/stat` on Linux) and automatically disables OS PAC + flushes final telemetry + exits completely if Plugxel closes without running `off`.
 
 ---
 
@@ -59,6 +60,7 @@ Typing `/pYTB-adblock` opens a dedicated `pYTB-adblock` tab. Subsequent commands
 | `setup` / `on` | Installs local Root CA (`Plugxel pYTB Local Root CA`), starts detached `proxy` daemon on `127.0.0.1:8787`, exports kit, and enables YouTube-scoped OS PAC proxy. |
 | `off` | Disables OS PAC proxy settings and stops the `proxy` daemon cleanly. |
 | `status` / `stats` | Shows daemon state, CA trust verification, PAC state, SponsorBlock/mitigation toggles, channel whitelist, and live counters. |
+| `logs [all\|stats\|errors\|filter <kw>\|clear\|<N>]` | Shows full persistent event logs, cumulative & live metrics, host watchdog status, and storage paths under `\.plugxel\data\pYTB\pYTB-adblock\logs\`. |
 | `doctor` | Runs `status`, detects installed browsers (Chrome, Edge, Brave, Firefox, Opera), and prints local PAC / CA / Userscript / MV3 URLs and paths. |
 | `ca <install\|uninstall\|status>` | Manages the local ECDSA P-256 Root CA in Windows `CurrentUser\Root` (+ Firefox `ImportEnterpriseRoots` HKCU policy) or Linux CA/NSS guidance. |
 | `proxy <on\|off>` | Toggles YouTube-scoped OS PAC (`http://127.0.0.1:8787/proxy.pac`). |

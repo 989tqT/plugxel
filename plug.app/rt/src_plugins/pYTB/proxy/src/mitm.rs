@@ -2,6 +2,7 @@
 
 use crate::assets::{build_userscript_js, PytbConfig};
 use crate::ca::CaAuthority;
+use crate::history;
 use crate::http::{
     finalize_rewritten_response, gunzip, read_body_for_headers, read_headers_only, read_request,
     write_all_flush, HttpMessage, MAX_REWRITE_BODY_BYTES,
@@ -15,6 +16,7 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConnection, St
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufReader, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -29,7 +31,7 @@ pub struct ProxyStats {
     pub sponsor_skipped: AtomicU64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ProxyStatsSnapshot {
     pub requests_total: u64,
     pub json_rewritten: u64,
@@ -58,10 +60,11 @@ pub struct ProxyState {
     pub stats: ProxyStats,
     pub client_tls_cfg: Arc<ClientConfig>,
     pub running: AtomicBool,
+    pub data_dir: Option<PathBuf>,
 }
 
 impl ProxyState {
-    pub fn new(ca: Arc<CaAuthority>, initial_cfg: PytbConfig) -> Arc<Self> {
+    pub fn new(ca: Arc<CaAuthority>, initial_cfg: PytbConfig, data_dir: Option<PathBuf>) -> Arc<Self> {
         let mut root_store = RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let mut client_cfg = ClientConfig::builder()
@@ -75,7 +78,14 @@ impl ProxyState {
             stats: ProxyStats::default(),
             client_tls_cfg: Arc::new(client_cfg),
             running: AtomicBool::new(true),
+            data_dir,
         })
+    }
+}
+
+fn log_mitm_event(state: &ProxyState, level: &str, kind: &str, summary: &str, details: &str) {
+    if let Some(ref dir) = state.data_dir {
+        history::append_event(dir, level, kind, summary, details);
     }
 }
 
@@ -179,11 +189,12 @@ fn handle_client_connection(mut stream: TcpStream, state: Arc<ProxyState>) -> Re
     let (method, target) = req.request_method_and_target();
     let method_upper = method.to_ascii_uppercase();
 
-    if method_upper == "CONNECT" {
+        if method_upper == "CONNECT" {
         let (host, port) = split_host_port(target, 443);
         let upstream_addr = match resolve_public_target(&host, port) {
             Ok(a) => a,
             Err(reason) => {
+                log_mitm_event(&state, "WARN", "SSRF_BLOCK", &format!("Blocked CONNECT {}", host), &reason);
                 let msg = format!("HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\n\r\n{}", reason.len(), reason);
                 let _ = write_all_flush(&mut stream, msg.as_bytes());
                 return Ok(());
@@ -257,9 +268,14 @@ fn handle_local_http_endpoint(
         }
         "/live.json" => {
             let snap = state.stats.snapshot();
+            let watch_pid = state
+                .data_dir
+                .as_ref()
+                .and_then(|d| history::read_watch_meta(d))
+                .map(|w| w.pid);
             let live = serde_json::json!({
                 "running": true,
-                "build_tag": "2026-12-08-live-no-badge",
+                "build_tag": "2026-12-09-watchdog-logs",
                 "enabled": cfg.enabled,
                 "mode": cfg.mode,
                 "sponsorblock_enabled": cfg.sponsorblock_enabled,
@@ -268,6 +284,7 @@ fn handle_local_http_endpoint(
                 "decoy_telemetry_spoof": cfg.decoy_telemetry_spoof,
                 "whitelist_count": cfg.whitelist_channels.len(),
                 "proxy_port": cfg.proxy_port,
+                "watch_pid": watch_pid,
                 "requests_total": snap.requests_total,
                 "json_rewritten": snap.json_rewritten,
                 "html_injected": snap.html_injected,
@@ -287,8 +304,10 @@ fn handle_local_http_endpoint(
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
                 if v.get("kind").and_then(|k| k.as_str()) == Some("sb") {
                     state.stats.sponsor_skipped.fetch_add(1, Ordering::Relaxed);
+                    log_mitm_event(state, "INFO", "SPONSOR_SKIP", "Skipped sponsored segment", "");
                 } else {
                     state.stats.ads_stripped.fetch_add(1, Ordering::Relaxed);
+                    log_mitm_event(state, "INFO", "JS_AD_BLOCK", "Client blocked/skipped ad", "");
                 }
             }
             send_simple_http(stream, 200, "application/json", b"{\"ok\":true}")
@@ -376,6 +395,7 @@ fn handle_tls_mitm(
             let probe_resp = synthetic_ad_probe_response(&path_owned);
             state.stats.decoy_spoofed.fetch_add(1, Ordering::Relaxed);
             state.stats.ads_stripped.fetch_add(1, Ordering::Relaxed);
+            log_mitm_event(&state, "INFO", "DECOY_SPOOF", &format!("Spoofed ad probe on {}", host), &history::sanitize_url_path(&path_owned));
             write_all_flush(client_reader.get_mut(), &probe_resp.to_wire_bytes())?;
             continue;
         }
@@ -455,6 +475,15 @@ fn handle_tls_mitm(
                     if let Some((cleaned, count)) = sanitize_json_bytes(&plain, &cfg) {
                         state.stats.json_rewritten.fetch_add(1, Ordering::Relaxed);
                         state.stats.ads_stripped.fetch_add(count, Ordering::Relaxed);
+                        if count > 0 {
+                            log_mitm_event(
+                                &state,
+                                "INFO",
+                                "JSON_STRIP",
+                                &format!("Stripped {} ad fields on {}", count, host),
+                                &history::sanitize_url_path(&path_owned),
+                            );
+                        }
                         finalize_rewritten_response(&mut resp, cleaned, was_gzip);
                     }
                 } else if is_html_candidate {
@@ -464,6 +493,13 @@ fn handle_tls_mitm(
                     if count > 0 {
                         state.stats.ads_stripped.fetch_add(count, Ordering::Relaxed);
                     }
+                    log_mitm_event(
+                        &state,
+                        "INFO",
+                        "HTML_INJECT",
+                        &format!("Injected stealth engine on {} (stripped={})", host, count),
+                        &history::sanitize_url_path(&path_owned),
+                    );
                     finalize_rewritten_response(&mut resp, rewritten, was_gzip);
                 }
             }

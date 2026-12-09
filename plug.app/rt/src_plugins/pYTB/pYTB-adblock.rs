@@ -8,7 +8,8 @@ static mut TAB_INITIALIZED: bool = false;
 fn print_banner() {
     bridge::print_info("Commands:");
     bridge::print_info("  setup | off | start | stop | restart");
-    bridge::print_info("  status | doctor | config | help");
+    bridge::print_info("  status | doctor | config | logs | help");
+    bridge::print_info("  logs [all|stats|errors|filter <kw>|clear|<N>]");
     bridge::print_info("  ca <install|uninstall|status> | proxy <on|off>");
     bridge::print_info("  mode <wire+js|hybrid|userscript|embed>");
     bridge::print_info("  sb <on|off|cats c1,c2> | whitelist <add|del> <ch>");
@@ -45,6 +46,24 @@ fn dispatch_subcommand(raw: &str) {
         "stop" => bridge::exec_proxy(&["stop"]),
         "restart" => bridge::exec_proxy(&["restart"]),
         "status" | "stats" | "live" => bridge::exec_proxy(&["status"]),
+        "logs" | "log" | "history" => {
+            let sub = tokens.get(1).copied().unwrap_or("tail");
+            if sub == "filter" {
+                if let Some(&q) = tokens.get(2) {
+                    if bridge::is_safe_token(q) {
+                        bridge::exec_proxy(&["logs", "filter", q]);
+                    } else {
+                        bridge::print_error("Invalid filter keyword.");
+                    }
+                } else {
+                    bridge::print_error("Usage: logs filter <keyword>");
+                }
+            } else if bridge::is_safe_token(sub) {
+                bridge::exec_proxy(&["logs", sub]);
+            } else {
+                bridge::print_error("Usage: logs [all|stats|errors|filter <keyword>|clear|<N>]");
+            }
+        }
         "doctor" => bridge::exec_proxy(&["doctor"]),
         "ca" => {
             let sub = tokens.get(1).copied().unwrap_or("status");

@@ -268,44 +268,9 @@ pub fn init_plugins(plugins_dir: &str) {
     walk_dir(path, &mut plug_files);
 
     let dest_root = path.parent().unwrap_or(path);
-    let marker_path = dest_root.join(".integrity_migration_v1_done");
-
-    // phase 1.5 one-time global migration check
-    if !marker_path.exists() {
-        print_info("[SECURITY-WARNING] Global integrity migration started. Backfilling plugin .integrity files...");
-        for p in &plug_files {
-            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                let name = stem.split('.').next().unwrap_or(stem);
-                let mut integrity_path = p.parent().unwrap().to_path_buf();
-                integrity_path.push(format!("{}.integrity", name));
-                if !integrity_path.exists() {
-                    let hash_val = fs::read_to_string(p).unwrap_or_default().trim().to_string();
-                    if !hash_val.is_empty() {
-                        let wasm_path = p.with_extension(&hash_val);
-                        if wasm_path.exists() {
-                            if let Ok(bytes) = fs::read(&wasm_path) {
-                                let sha256_hex = crate::ops::utils::calculate_buffer_sha256(&bytes);
-                                // write in TOML format with wasm_sha256 only (permissions_hash comes
-                                // from registry install, not from migration)
-                                let integrity_content = format!("wasm_sha256 = \"{}\"\n", sha256_hex);
-                                if let Err(e) = crate::ops::utils::write_atomic(&integrity_path, integrity_content.as_bytes()) {
-                                    print_error(&format!("Migration failed to write integrity file for {}: {}", name, e));
-                                } else {
-                                    print_info(&format!("[SECURITY-WARNING] Generated integrity file for pre-existing plugin: {}", name));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // write marker atomically
-        if let Err(e) = crate::ops::utils::write_atomic(&marker_path, b"v1_done") {
-            print_error(&format!("Failed to write global migration marker: {}", e));
-        } else {
-            print_info("[SECURITY] Global integrity migration complete. Marker written.");
-        }
+    let legacy_marker = dest_root.join(".integrity_migration_v1_done");
+    if legacy_marker.exists() {
+        let _ = fs::remove_file(&legacy_marker);
     }
 
     let unified_manifest_path = path.join("plugin.toml");

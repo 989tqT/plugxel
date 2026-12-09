@@ -2,9 +2,16 @@
 
 ---
 
-## [Unreleased] - 2026-12-08
+## [Unreleased] - 2026-12-09
 
 ### Added
+
+- **`pYTB-adblock` Host-Exit Auto-Shutdown Watchdog (`plug.app/rt/src_plugins/pYTB/proxy/src/history.rs`, `main.rs`):**
+  - Automatically detects the parent `plugxel` host PID + process creation timestamp (`CreateToolhelp32Snapshot` / `OpenProcess(SYNCHRONIZE)` / `WaitForSingleObject` on Windows; `/proc/<ppid>/stat` on Linux) when `setup`/`start` runs from Plugxel.
+  - Immediately disables system PAC (`setup::proxy_off()`), flushes final stats + `AUTO_SHUTDOWN` log entry, removes `proxy.pid`, and exits `proxy` completely if `plugxel` exits abruptly, closes without running `off`, or is terminated.
+- **`pYTB-adblock` Persistent Log History & `logs` Command (`history.rs`, `mitm.rs`, `main.rs`, `pYTB-adblock.rs`):**
+  - Added rotating structured event logs (`logs/events.jsonl` with 2 MiB rotation to `events.jsonl.1`) and cumulative multi-session telemetry counters (`logs/totals.json`) stored under `%SystemDrive%\.plugxel\data\pYTB\pYTB-adblock\logs\` (`$HOME/.plugxel/data/pYTB/pYTB-adblock/logs/` on Linux).
+  - Added `logs [all|stats|errors|filter <kw>|clear|<N>]` (aliases `log`, `history`) in `pYTB-adblock` and `proxy` to inspect full event history, cumulative + live metrics, daemon/watchdog PIDs, and PAC/CA state.
 
 - **Minimize-to-Tray (Windows & Linux) & Brand Tray Icon (`plug.app/src/*/api/intf/main_*.cpp`, `plug.res/ast/ico/`):**
   - Windows (`main_w.cpp`): added a top-right custom header minimize button (`—`), `WS_MINIMIZEBOX | WS_SYSMENU` support, `WM_SYSCOMMAND (SC_MINIMIZE)` / `WM_SIZE (SIZE_MINIMIZED)` interception, `Shell_NotifyIconW` (`NOTIFYICONDATAW`, `TaskbarCreated` re-registration) using the embedded Plugxel brand icon (`IDI_PLUGXEL_TRAY = 102`, `plug.res/ast/ico/tray.ico`), left-click/double-click restore, and right-click context menu (`Open plugxel`, `Exit`), guarded in headless mode.
@@ -30,6 +37,10 @@
 - Rotated `REGISTRY_PUBKEY` in `plug.app/rt/handlers/ops/cmds/c_plug/check/mod.rs` and LF-normalized `pluglists.json` (`pluglists.json.minisig` requires updated signature with active secret key).
 - Stopped inheriting plugxel stdout/stderr handles into detached companion `proxy` processes (`CreateProcessW` `bInheritHandles = 0` on Windows) and added `LocalMachine\Root` CA trust fallback when `certutil -user` cannot install non-interactively.
 
+### Removed / Security
+
+- Eliminated the legacy `.integrity_migration_v1_done` backfill marker mechanism in `plug.app/rt/handlers/ops/plugin_mgr.rs` (`test_sandbox_rules.py` updated): missing `.integrity` sidecars on untrusted plugins are always rejected fail-closed, and any leftover `.integrity_migration_v1_done` marker under `.plugxel/` is proactively removed at startup.
+
 ### Fixed
 
 - Fixed stale/orphaned `proxy` daemon handling across `proxy/src/main.rs` (`cmd_stop` listener PID lookup via `netstat`/`lsof` when `proxy.pid` is absent, `cmd_start` build-tag version check replacing outdated daemons) and added `/stats.json` fallback in `poll_pytb_live_json` (`plugin_mgr.rs`) so metrics never display frozen zeros while a proxy is active.
@@ -43,6 +54,10 @@
 ---
 
 ## [0.1.2a] - 2026-10-08
+
+### Removed / Security
+
+- Eliminated the legacy `.integrity_migration_v1_done` backfill marker mechanism in `plug.app/rt/handlers/ops/plugin_mgr.rs` (`test_sandbox_rules.py` updated): missing `.integrity` sidecars on untrusted plugins are always rejected fail-closed, and any leftover `.integrity_migration_v1_done` marker under `.plugxel/` is proactively removed at startup.
 
 ### Fixed
 * Compiler error in `main_w.cpp`: resolved duplicate switch case value `32778` (`WM_APP + 10` and `WM_APP_REQUEST_CLOSE`) by consolidating window close requests into a single canonical `WM_APP_REQUEST_CLOSE` handler.
@@ -71,6 +86,10 @@
 * Shell blacklisting security reinforcement: added `dash` shell to the banned executable list in the sandbox to block unauthorized access by untrusted plugins.
 * Shared `get_plugins_dir()` utility in `utils.rs` for consistent cross-platform plugin storage path resolution (`$HOME/.plugxel/plugins` on Linux, `%SystemDrive%\.plugxel\plugins` on Windows).
 * Permission gates for `get_env` and `net_post` WASM host imports — load-time import validation and runtime call-time enforcement against `plugin.toml` declarations.
+
+### Removed / Security
+
+- Eliminated the legacy `.integrity_migration_v1_done` backfill marker mechanism in `plug.app/rt/handlers/ops/plugin_mgr.rs` (`test_sandbox_rules.py` updated): missing `.integrity` sidecars on untrusted plugins are always rejected fail-closed, and any leftover `.integrity_migration_v1_done` marker under `.plugxel/` is proactively removed at startup.
 
 ### Fixed
 * Linux CI cross-compilation failure (`x86_64-pc-windows-gnu` target) — removed orphaned `.cargo/config.toml` that forced incorrect target resolution on Linux runners.
@@ -103,6 +122,10 @@
 
 ### Added
 * End-to-end interactive mock HTTP server registry download tests (Test Case 8, 9, and 10) in `test_sandbox_rules.py`.
+
+### Removed / Security
+
+- Eliminated the legacy `.integrity_migration_v1_done` backfill marker mechanism in `plug.app/rt/handlers/ops/plugin_mgr.rs` (`test_sandbox_rules.py` updated): missing `.integrity` sidecars on untrusted plugins are always rejected fail-closed, and any leftover `.integrity_migration_v1_done` marker under `.plugxel/` is proactively removed at startup.
 
 ### Fixed
 * MSVC Windows entrypoint linker failures (`WinMain` unresolved) in `CMakeLists.txt` using `/ENTRY:mainCRTStartup`.

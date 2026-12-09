@@ -268,29 +268,25 @@ def main():
             print(f"Stdout:\n{stdout}\nStderr:\n{stderr}")
             failed = True
 
-        # test case 5: migration and post-migration bypass block (phase 4.3 case and b)
-        print("\n[SANDBOX] Test Case 5: Global migration and bypass blocking...")
+        # test case 5: fail-closed missing integrity sidecar & legacy marker cleanup
+        print("\n[SANDBOX] Test Case 5: Fail-closed missing integrity sidecar & marker removal...")
         shutil.rmtree(plug_dir)
         plug_dir.mkdir()
         
-        # determine global migration marker path
         marker_path = plug_dir.parent / ".integrity_migration_v1_done"
-        if marker_path.exists():
-            marker_path.unlink()
+        with open(marker_path, "w", encoding="utf-8") as f:
+            f.write("v1_done")
             
-        # set up plugin without .integrity file on disk
         setup_plugin_sandbox(
             "ok_plugin",
             fixtures_build / "ok_plugin.wasm",
             manifests_dir / "ok_plugin.toml",
             plug_dir
         )
-        # delete .integrity file so we simulate pre-existing plugin before patch
         integrity_file = plug_dir / "ok_plugin.integrity"
         if integrity_file.exists():
             integrity_file.unlink()
             
-        # run plug. it should perform migration, create .integrity file, and create marker
         proc = subprocess.Popen(
             [target_bin],
             stdin=subprocess.PIPE,
@@ -304,49 +300,17 @@ def main():
         )
         stdout, stderr = proc.communicate(input="/e\n", timeout=10)
         
-        # verify migration occurred (marker created, integrity file created)
-        if marker_path.exists() and integrity_file.exists():
-            print("[PASS] Global migration backfilled integrity file and created marker successfully.")
+        if not marker_path.exists() and ("Missing integrity sidecar" in stderr or "Missing integrity sidecar" in stdout):
+            print("[PASS] Legacy migration marker removed and missing integrity sidecar blocked fail-closed.")
         else:
-            print("[FAIL] Global migration did not execute or create expected sidecars!")
-            failed = True
-            
-        # case b: now with marker present, delete .integrity file and try loading again
-        # this simulates attacker deleting integrity sidecar
-        if integrity_file.exists():
-            integrity_file.unlink()
-            
-        proc = subprocess.Popen(
-            [target_bin],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            startupinfo=startupinfo,
-            creationflags=creationflags,
-            env={**os.environ, "PLUGXEL_HEADLESS": "1", "PLUG_HEADLESS": "1"}
-        )
-        stdout, stderr = proc.communicate(input="/e\n", timeout=10)
-        
-        # it must be rejected with "missing integrity sidecar"
-        if "Missing integrity sidecar" in stderr or "Missing integrity sidecar" in stdout:
-            print("[PASS] Post-migration bypass block (deleting sidecar) verified successfully.")
-        else:
-            print("[FAIL] Post-migration missing integrity file was not blocked!")
-            print(f"Stdout:\n{stdout}\nStderr:\n{stderr}")
+            print("[FAIL] Missing integrity sidecar was not blocked or legacy marker was not removed!")
+            print(f"MarkerExists={marker_path.exists()} Stdout:\n{stdout}\nStderr:\n{stderr}")
             failed = True
 
         # test case 6: trusted plugin bypass check (case c)
         print("\n[SANDBOX] Test Case 6: Trusted plugin bypass integrity file check...")
         shutil.rmtree(plug_dir)
         plug_dir.mkdir()
-
-        # determine global migration marker path
-        marker_path = plug_dir.parent / ".integrity_migration_v1_done"
-        if not marker_path.exists():
-            with open(marker_path, "w") as f:
-                f.write("v1_done")
 
         # find official wasm file matching hardcoded trust hash
         canonical_wasm = project_root / "plugins" / "pTerm" / "pTerm.9ada6ad5b1026e126bfc212364d1ad9876c0d280b6477498d8a2220e99091f14"

@@ -18,6 +18,7 @@ pub extern "C" fn c_init() -> i32 {
                 crate::ops::plugin_mgr::init_plugins(path_str);
             }
         }
+        crate::ops::cmds::c_plug::updater::init_and_spawn_watcher();
     });
     0
 }

@@ -7,7 +7,7 @@ pub extern "C" fn c_q(_args: *const i8) -> i32 {
         "  /e      - Exit application",
         "  /tab    - Open new tab",
         "  /tray   - Configure minimize-to-tray (on|off|hide|show|status)",
-        "  /plug   - Install plugin from URL",
+        "  /plug   - Install plugin or update (/plug update [name|status|quarantine|restore|purge])",
         "  /plug*  - Check registry / list plugins",
         "  /plug-  - Delete a plugin by hash",
     ];

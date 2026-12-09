@@ -7,11 +7,25 @@ use url::Url;
 
 // minisign public key for registry signature verification (baked in at build time)
 // generated with: minisign -G -p pubkey_new.txt -s passkey_new.txt
-const REGISTRY_PUBKEY: &str = "RWQzbnp3KYITRCio9k7tNQfsA5CHhXYIZ6UePoKSszgT19k58I1WE9H6";
+pub(crate) const REGISTRY_PUBKEY: &str = "RWQzbnp3KYITRCio9k7tNQfsA5CHhXYIZ6UePoKSszgT19k58I1WE9H6";
+
+pub(crate) fn resolve_registry_url() -> String {
+    std::env::var("PLUGXEL_REGISTRY_URL")
+        .or_else(|_| std::env::var("PLUG_REGISTRY_URL"))
+        .unwrap_or_else(|_| "https://raw.githubusercontent.com/989tqT/plugxel/trunk/pluglists.json".to_string())
+}
+
+pub(crate) fn is_loopback_registry(registry_url: &str) -> bool {
+    if let Ok(parsed) = Url::parse(registry_url) {
+        let host = parsed.host_str().unwrap_or("");
+        return host == "127.0.0.1" || host == "::1" || host == "localhost";
+    }
+    false
+}
 
 /// enforce HTTPS scheme for registry/WASM downloads (defense in depth)
 /// allows HTTP only for loopback addresses (127.0.0.1/localhost) for test infra
-fn enforce_https(url: &str) -> Result<(), String> {
+pub(crate) fn enforce_https(url: &str) -> Result<(), String> {
     let parsed = Url::parse(url).map_err(|e| format!("Invalid URL: {}", e))?;
     if parsed.scheme() != "https" {
         // allow http on loopback for local test servers
@@ -24,23 +38,38 @@ fn enforce_https(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_registry_signature(registry_path: &std::path::Path) -> Result<(), String> {
-    use std::fs;
-    
-    let registry_url = std::env::var("PLUGXEL_REGISTRY_URL").or_else(|_| std::env::var("PLUG_REGISTRY_URL")).unwrap_or_else(|_| {
-        "https://raw.githubusercontent.com/989tqT/plugxel/trunk/pluglists.json".to_string()
-    });
-
-    // Skip verification for local loopback test server (matching enforce_https)
-    if let Ok(parsed) = Url::parse(&registry_url) {
-        let host = parsed.host_str().unwrap_or("");
-        if host == "127.0.0.1" || host == "::1" || host == "localhost" {
+pub(crate) fn verify_registry_bytes(
+    registry_url: &str,
+    registry_content: &[u8],
+    sig_content_opt: Option<&[u8]>,
+) -> Result<(), String> {
+    if is_loopback_registry(registry_url) {
+        if sig_content_opt.is_none() {
             return Ok(());
         }
     }
+    let sig_content = sig_content_opt
+        .ok_or_else(|| "Missing registry signature bytes".to_string())?;
+    let pubkey = PublicKey::from_base64(REGISTRY_PUBKEY)
+        .map_err(|e| format!("Invalid public key: {}", e))?;
+    let signature = minisign_verify::Signature::decode(&String::from_utf8_lossy(sig_content))
+        .map_err(|e| format!("Invalid signature format: {}", e))?;
+    pubkey
+        .verify(registry_content, &signature, true)
+        .map_err(|e| format!("Registry signature verification failed: {}", e))?;
+    Ok(())
+}
+
+fn verify_registry_signature(registry_path: &std::path::Path) -> Result<(), String> {
+    use std::fs;
+
+    let registry_url = resolve_registry_url();
+    if is_loopback_registry(&registry_url) {
+        return Ok(());
+    }
 
     let sig_path = registry_path.with_extension("json.minisig");
-    
+
     // download signature file if not present
     if !sig_path.exists() {
         let sig_url = format!("{}.minisig", registry_url);
@@ -56,22 +85,13 @@ fn verify_registry_signature(registry_path: &std::path::Path) -> Result<(), Stri
             return Err("Failed to download registry signature file".into());
         }
     }
-    
+
     let registry_content = fs::read(registry_path)
         .map_err(|e| format!("Failed to read registry: {}", e))?;
     let sig_content = fs::read(&sig_path)
         .map_err(|e| format!("Failed to read signature: {}", e))?;
-    
-    let pubkey = PublicKey::from_base64(REGISTRY_PUBKEY)
-        .map_err(|e| format!("Invalid public key: {}", e))?;
 
-    let signature = minisign_verify::Signature::decode(&String::from_utf8_lossy(&sig_content))
-        .map_err(|e| format!("Invalid signature format: {}", e))?;
-
-    pubkey.verify(&registry_content, &signature, true)
-        .map_err(|e| format!("Registry signature verification failed: {}", e))?;
-    
-    Ok(())
+    verify_registry_bytes(&registry_url, &registry_content, Some(&sig_content))
 }
 
 #[derive(serde::Deserialize)]
@@ -102,13 +122,17 @@ pub struct CloudPlugin {
 pub struct CloudRepo {
     pub repo_version: String,
     #[serde(default)]
+    pub repo_seq: Option<u64>,
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    #[serde(default)]
     pub suites: std::collections::BTreeMap<String, CloudSuite>,
     pub plugins: Vec<CloudPlugin>,
 }
 
 
 
-fn compare_versions(registry: &str, local: &str) -> bool {
+pub(crate) fn compare_versions(registry: &str, local: &str) -> bool {
     let parse_ver = |s: &str| -> Vec<u32> {
         let clean_s: String = s.chars().filter(|c| c.is_digit(10) || *c == '.').collect();
         clean_s.split('.')
@@ -203,15 +227,24 @@ pub fn c_check(_args: *const i8) -> i32 {
             match serde_json::from_str::<CloudRepo>(&content) {
                 Ok(repo) => {
                     print_info(&format!("Plug Registry v{} [VERIFIED]", repo.repo_version));
-                    let loaded_info = crate::ops::plugin_mgr::get_loaded_plugins_info();
+                    let deadlines = crate::ops::cmds::c_plug::updater::process_verified_registry_snapshot(&content, None, false);
+                    let loaded_info = crate::ops::plugin_mgr::get_loaded_plugins_full();
                     for p in repo.plugins {
                         let hash = crate::ops::utils::rand_hash(&p.name);
                         session.insert(hash.clone(), (p.name.clone(), p.sha256.clone().unwrap_or_default(), p.permissions_hash.clone()));
                         let off_tag = if p.official { "[Official]" } else { "" };
                         let mut status_tag = String::new();
-                        if let Some((_, _, local_ver)) = loaded_info.iter().find(|(n, _, _)| *n == p.name) {
-                            if compare_versions(&p.version, local_ver) {
-                                status_tag = format!(" [OUTDATED: Local v{} -> Registry v{}]", local_ver, p.version);
+                        if let Some((_, _, local_ver, local_sha)) = loaded_info.iter().find(|(n, _, _, _)| *n == p.name) {
+                            let is_newer = compare_versions(&p.version, local_ver);
+                            let same_ver_patch = p.version == *local_ver
+                                && p.sha256.as_deref().map_or(false, |rs| !rs.is_empty() && rs != local_sha);
+                            if is_newer || same_ver_patch {
+                                let rem = deadlines.get(&p.name).cloned().unwrap_or_default();
+                                if rem.is_empty() {
+                                    status_tag = format!(" [OUTDATED: Local v{} -> Registry v{}]", local_ver, p.version);
+                                } else {
+                                    status_tag = format!(" [OUTDATED: Local v{} -> Registry v{} | {}]", local_ver, p.version, rem);
+                                }
                             } else {
                                 status_tag = " [Installed]".to_string();
                             }
@@ -241,7 +274,7 @@ pub fn c_check(_args: *const i8) -> i32 {
     0
 }
 
-fn find_local_file(filename: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn find_local_file(filename: &str) -> Option<std::path::PathBuf> {
     // scan upwards from executable path to find target file
     if let Ok(exe) = std::env::current_exe() {
         let mut parent = exe.parent();

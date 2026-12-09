@@ -141,6 +141,7 @@ struct IntegrityToml {
 pub struct Plugin {
     pub name: String,
     pub hash: String,
+    pub wasm_sha256: String,
     pub manifest: Manifest,
     pub is_trusted: bool,
     store: Store,
@@ -1470,6 +1471,7 @@ fn load_plugin(wasm_path: &Path, manifest: &Manifest, hash: &str) -> Result<(), 
     plugins.push(Plugin {
         name: manifest.name.clone(),
         hash: hash.to_string(),
+        wasm_sha256: sha256_hex,
         manifest: manifest.clone(),
         is_trusted,
         store,
@@ -1503,6 +1505,22 @@ pub fn get_loaded_plugins() -> Vec<(String, String)> {
 pub fn get_loaded_plugins_info() -> Vec<(String, String, String)> {
     let plugins = PLUGINS.lock().unwrap();
     plugins.iter().filter(|p| p.name != "api").map(|p| (p.name.clone(), p.hash.clone(), p.manifest.version.clone())).collect()
+}
+
+pub fn get_loaded_plugins_full() -> Vec<(String, String, String, String)> {
+    let plugins = PLUGINS.lock().unwrap();
+    plugins
+        .iter()
+        .filter(|p| p.name != "api")
+        .map(|p| (p.name.clone(), p.hash.clone(), p.manifest.version.clone(), p.wasm_sha256.clone()))
+        .collect()
+}
+
+pub fn unload_plugin_by_name(name: &str) -> bool {
+    let mut plugins = PLUGINS.lock().unwrap();
+    let before = plugins.len();
+    plugins.retain(|p| p.name != name);
+    plugins.len() < before
 }
 
 /// called when ui tab is closed. drops any plugin instance that was

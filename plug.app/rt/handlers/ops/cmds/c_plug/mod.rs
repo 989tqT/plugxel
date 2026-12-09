@@ -7,6 +7,7 @@ use crate::ops::host::{print_info, print_error};
 pub mod check;
 pub mod progress;
 pub mod del;
+pub mod updater;
 
 pub fn c_plug(args: *const i8) -> i32 {
     let hash = match crate::ops::utils::safe_cstr_to_string(args) {
@@ -15,8 +16,13 @@ pub fn c_plug(args: *const i8) -> i32 {
     };
 
     if hash.is_empty() {
-        print_error("Usage: /plug [hash]");
+        print_error("Usage: /plug [hash | update [name|status]]");
         return -1;
+    }
+
+    if hash == "update" || hash.starts_with("update ") {
+        let sub = hash.strip_prefix("update").unwrap_or("").trim();
+        return updater::cmd_plug_update(sub);
     }
 
     let (plugin_name, registry_sha256, registry_permissions_hash) = {
@@ -172,19 +178,22 @@ pub fn install_plugin_manually(clean_name: &str, session_hash: &str, registry_sh
             let mut dest_integrity = dest_dir.clone();
             dest_integrity.push(format!("{}.integrity", clean_name));
 
-            // parse the downloaded manifest to compute permissions hash
-            let computed_perms_hash = if let Ok(content) = fs::read_to_string(&dest_toml) {
+            // parse downloaded manifest to compute permissions hash and version
+            let (computed_perms_hash, installed_ver) = if let Ok(content) = fs::read_to_string(&dest_toml) {
                 if let Ok(pm) = toml::from_str::<crate::ops::plugin_mgr::PluginManifest>(&content) {
                     if let Some(manifest) = pm.plugin.iter().find(|m| m.name == clean_name) {
-                        Some(crate::ops::utils::calculate_permissions_hash(manifest))
+                        (
+                            Some(crate::ops::utils::calculate_permissions_hash(manifest)),
+                            manifest.version.clone(),
+                        )
                     } else {
-                        None
+                        (None, "1.0.0".to_string())
                     }
                 } else {
-                    None
+                    (None, "1.0.0".to_string())
                 }
             } else {
-                None
+                (None, "1.0.0".to_string())
             };
 
             let perms_hash_valid = match (computed_perms_hash.as_deref(), registry_permissions_hash) {
@@ -225,6 +234,7 @@ pub fn install_plugin_manually(clean_name: &str, session_hash: &str, registry_sh
             if let Err(e) = crate::ops::utils::write_atomic(&dest_hash, session_hash.as_bytes()) {
                 print_error(&format!("Failed to write selection hash: {}", e));
             }
+            updater::cleanup_superseded_plugin_files(&clean_name, &session_hash);
 
             if !silent {
                 print_info("Files downloaded.");
@@ -234,6 +244,7 @@ pub fn install_plugin_manually(clean_name: &str, session_hash: &str, registry_sh
             }
 
             crate::ops::plugin_mgr::init_plugins(dest_root.to_str().unwrap());
+            updater::mark_plugin_updated(&clean_name, &installed_ver, &sha256_hex);
             success = true;
         } else {
             print_error("Failed to download the plugin manifest. Installation aborted.");

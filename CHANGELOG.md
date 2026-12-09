@@ -6,6 +6,10 @@
 
 ### Added
 
+- **Plugin Auto-Update Watcher, CLI Notifier, TUF Freshness Guards & Quarantine/Purge Engine `v1.0.0` (`plug.app/rt/handlers/ops/cmds/c_plug/updater.rs`, `c_plug/mod.rs`, `check/mod.rs`, `plugin_mgr.rs`, `proc.rs`, `utils.rs`):**
+  - Persistent tracker state at `%SystemDrive%\.plugxel\plugin_updates.json` (`$HOME/.plugxel/plugin_updates.json` on Linux) sealed with keyed HMAC-SHA256 (`.tracker.key`, `0600` on Unix) for corruption/casual-edit detection plus monotonic `highest_seen_clock` & HTTP `Date` sanity floor; tracker seal anomalies recover conservatively into quarantine-safe mode instead of triggering destructive DoS.
+  - Non-blocking background registry polling (`ETag` / `If-None-Match` HTTP 304 conditional requests, short timeouts) verifying `pluglists.json` + `.minisig` via `minisign-verify`, enforcing TUF anti-rollback & anti-freeze rules (`repo_version`, optional signed `repo_seq` & `expires_at`), and deferring cleanly offline (`deferred_offline`).
+  - Defaults after the 7-day (`604,800s`) deadline to **Quarantine** (unloads plugin, moves binaries to `\.plugxel\quarantine\<name>\`, strips `[[plugin]]` from `plugin.toml` so outdated binaries cannot run while preserving safe recoverability); added `/plug update [status|<plugin>|quarantine|restore <plugin>|purge <plugin>]` and opt-in `PLUGXEL_UPDATE_ENFORCEMENT=purge` writing an authenticated `PXL_DESTROY_V1` encrypted container with zeroized ephemeral keys.
 - **`pYTB-adblock` Host-Exit Auto-Shutdown Watchdog (`plug.app/rt/src_plugins/pYTB/proxy/src/history.rs`, `main.rs`):**
   - Automatically detects the parent `plugxel` host PID + process creation timestamp (`CreateToolhelp32Snapshot` / `OpenProcess(SYNCHRONIZE)` / `WaitForSingleObject` on Windows; `/proc/<ppid>/stat` on Linux) when `setup`/`start` runs from Plugxel.
   - Immediately disables system PAC (`setup::proxy_off()`), flushes final stats + `AUTO_SHUTDOWN` log entry, removes `proxy.pid`, and exits `proxy` completely if `plugxel` exits abruptly, closes without running `off`, or is terminated.

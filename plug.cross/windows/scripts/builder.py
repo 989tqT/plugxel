@@ -60,9 +60,29 @@ def build_rust_plugins(tools, env):
     print("\n=== Building WASM Plugins ===")
     PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
     src_plugins_dir = RUST_DIR / "src_plugins"
-    
+
     import hashlib
-    
+    import json
+    import tomllib
+
+    manifest_entries = {}
+    src_toml = src_plugins_dir / "plugin.toml"
+    if src_toml.exists():
+        toml_data = tomllib.loads(src_toml.read_text(encoding="utf-8"))
+        for entry in toml_data.get("plugin", []):
+            if "name" in entry:
+                manifest_entries[entry["name"]] = entry
+
+    def _calc_permissions_hash(entry):
+        perms = sorted(entry.get("permissions", []))
+        cmds = sorted(
+            entry.get("allowed_commands", []),
+            key=lambda c: (c.get("path", ""), c.get("args_pattern", "")),
+        )
+        snapshot = {"permissions": perms, "allowed_commands": cmds}
+        raw = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
     for f in src_plugins_dir.rglob("*.rs"):
         if f.stem.startswith("."):
             continue
@@ -91,25 +111,38 @@ def build_rust_plugins(tools, env):
         with open(out_hash, "w", encoding="utf-8") as hf:
             hf.write(hash_val)
 
-        # Compute SHA-256 for hardcoded trust injection
+        computed_sha = hashlib.sha256(out_wasm.read_bytes()).hexdigest()
+        perms_hash = _calc_permissions_hash(manifest_entries.get(name, {}))
+        integrity_lines = f'wasm_sha256 = "{computed_sha}"\npermissions_hash = "{perms_hash}"\n'
+        with open(plugin_out_dir / f"{name}.integrity", "w", encoding="utf-8") as inf:
+            inf.write(integrity_lines)
+
+        # verify pterm trust pin without silently overwriting signed state
         if name == "pTerm":
             hash_file_path = RUST_DIR / "pterm_hash.txt"
-            # Use the canonical registry hash (matching pluglists.json sha256)
-            canonical_hash = "9ada6ad5b1026e126bfc212364d1ad9876c0d280b6477498d8a2220e99091f14"
-            with open(hash_file_path, "w", encoding="utf-8") as hf:
-                hf.write(canonical_hash)
-            print(f"[WASM] Set pTerm hardcoded trust hash: {canonical_hash}")
+            pinned_hash = hash_file_path.read_text(encoding="utf-8").strip() if hash_file_path.exists() else ""
+            if not pinned_hash:
+                hash_file_path.write_text(computed_sha, encoding="utf-8")
+                pinned_hash = computed_sha
+            else:
+                os.utime(hash_file_path, None)
+            if pinned_hash != computed_sha:
+                print(
+                    f"[SECURITY-WARN] Compiled pTerm SHA-256 ({computed_sha}) mismatches pinned "
+                    f"pterm_hash.txt ({pinned_hash}). Reconcile P1 pins + Minisign registry before release."
+                )
+            else:
+                print(f"[WASM] Verified pTerm trust hash matches pterm_hash.txt: {pinned_hash}")
         elif name == "pYTB-adblock":
-            computed_sha = hashlib.sha256(out_wasm.read_bytes()).hexdigest()
             shutil.copy2(out_wasm, plugin_out_dir / name)
             hash_file_path = RUST_DIR / "pYTB_adblock_hash.txt"
-            with open(hash_file_path, "w", encoding="utf-8") as hf:
-                hf.write(computed_sha)
-            with open(plugin_out_dir / f"{name}.integrity", "w", encoding="utf-8") as inf:
-                inf.write(f'wasm_sha256 = "{computed_sha}"\n')
+            if hash_file_path.read_text(encoding="utf-8").strip() != computed_sha:
+                print(
+                    f"[SECURITY-WARN] Compiled pYTB-adblock SHA-256 ({computed_sha}) differs from "
+                    f"pYTB_adblock_hash.txt; verify signed registry alignment."
+                )
             print(f"[WASM] Set pYTB-adblock trust hash: {computed_sha}")
 
-    src_toml = src_plugins_dir / "plugin.toml"
     dst_toml = PLUGINS_DIR / "plugin.toml"
     if src_toml.exists():
         shutil.copy2(src_toml, dst_toml)
@@ -243,7 +276,11 @@ def main():
         headless_test_build = True
         sys.argv.remove("--headless-test")
         
-    tc_name = sys.argv[1] if len(sys.argv) > 1 else config.get("active_toolchain", "clang-x64")
+    tc_name = (
+        sys.argv[1]
+        if len(sys.argv) > 1
+        else os.environ.get("PLUGXEL_TOOLCHAIN") or config.get("active_toolchain", "clang-x64")
+    )
     
     if tc_name not in config["toolchains"]:
         print(f"[ERROR] Toolchain '{tc_name}' not defined in config/toolchains.json")
@@ -267,6 +304,17 @@ def main():
             
     if "bin_path" in tc_config:
         env["PATH"] = f"{tc_config['bin_path']};{env.get('PATH', '')}"
+
+    # align gnu build scripts with gnu host rustc when msvc link.exe is unavailable
+    if not tc_name.startswith("msvc") and "RUSTUP_TOOLCHAIN" not in env and not shutil.which("link.exe", path=env.get("PATH")):
+        tc_toml = ROOT_DIR / "rust-toolchain.toml"
+        if tc_toml.exists():
+            import tomllib
+            ch = tomllib.loads(tc_toml.read_text(encoding="utf-8")).get("toolchain", {}).get("channel", "")
+            if ch:
+                gnu_tc = f"{ch}-x86_64-pc-windows-gnu"
+                if (Path.home() / ".rustup" / "toolchains" / gnu_tc).exists():
+                    env["RUSTUP_TOOLCHAIN"] = gnu_tc
         
     build_rust_plugins(tools, env)
     

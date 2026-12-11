@@ -7,18 +7,98 @@ on:
 
 permissions:
   contents: write
+  actions: read
+  checks: read
 
 jobs:
+  preflight:
+    name: Release Preflight Gates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Full History
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Enforce Tagged Commit Is Ancestor of Trunk
+        shell: bash
+        run: |
+          git fetch origin trunk --depth=0 || git fetch origin trunk
+          if ! git merge-base --is-ancestor "${{ github.sha }}" origin/trunk; then
+            echo "::error::Tag ${{ github.ref_name }} (${{ github.sha }}) is not reachable from origin/trunk."
+            exit 1
+          fi
+
+      - name: Enforce Passing CI Workflow Run on Exact Commit SHA
+        shell: python
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          import json
+          import os
+          import subprocess
+          import sys
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["TARGET_SHA"]
+          out = subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&per_page=20"],
+              text=True,
+          )
+          runs = json.loads(out).get("workflow_runs", [])
+          passing_run = next(
+              (r for r in runs if r.get("status") == "completed" and r.get("conclusion") == "success"),
+              None,
+          )
+          if not passing_run:
+              print(f"::error::No completed successful CI workflow run found for commit {sha}.")
+              sys.exit(1)
+
+          run_id = passing_run["id"]
+          jobs_out = subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=50"],
+              text=True,
+          )
+          jobs = json.loads(jobs_out).get("jobs", [])
+          required_prefixes = (
+              "Security Audit",
+              "Rust Unit Tests",
+              "Build plug (Windows)",
+              "Build plug (Linux)",
+          )
+          missing = [
+              p for p in required_prefixes
+              if not any(j.get("name", "").startswith(p) for j in jobs)
+          ]
+          rust_jobs = [j for j in jobs if j.get("name", "").startswith("Rust Unit Tests")]
+          if len(rust_jobs) < 2:
+              missing.append("Rust Unit Tests (expected >=2 matrix jobs)")
+          failed = [
+              f"{j.get('name')} ({j.get('conclusion')})"
+              for j in jobs
+              if j.get("conclusion") != "success"
+          ]
+          if missing or failed:
+              print(f"::error::CI run {run_id} incomplete/failed on {sha}: missing={missing}, failed={failed}")
+              sys.exit(1)
+          print(f"[PREFLIGHT] Verified CI run {run_id} passed all required jobs on {sha}.")
+
   build-windows:
-    name: Build Windows Release
+    name: Build & Verify Windows Release
     runs-on: windows-latest
+    needs: preflight
+    env:
+      PLUGXEL_TOOLCHAIN: msvc-x64
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
+          toolchain: "1.100.1"
           targets: wasm32-unknown-unknown, x86_64-pc-windows-msvc
 
       - name: Set up MSVC & Developer Command Prompt
@@ -27,96 +107,83 @@ jobs:
       - name: Set up CMake & Ninja
         uses: lukka/get-cmake@latest
 
-      - name: Build Rust Static Library
-        working-directory: plug.app/rt
-        run: cargo build --release --lib --target x86_64-pc-windows-msvc
+      - name: Build Production Host, Proxy & Plugins
+        run: python plug.cross/windows/scripts/builder.py msvc-x64
 
-      - name: Build WASM Plugins
-        shell: bash
-        run: |
-          mkdir -p release_pkg
-          mkdir -p release_pkg/plugins
-          rustc --target wasm32-unknown-unknown --crate-type cdylib plug.app/rt/src_plugins/pTerm/pTerm.rs -o release_pkg/plugins/pTerm.wasm -C opt-level=z -C lto=true -C link-arg=--allow-undefined
-          cp plug.app/rt/src_plugins/plugin.toml release_pkg/plugins/plugin.toml
+      - name: Run Release Packaging Unit Tests
+        run: python -m unittest tests/unit/test_release_packaging.py -v
 
-      - name: Run CMake Configuration
-        run: |
-          cmake -G Ninja -S plug.cross/windows -B plug.cross/windows/build "-DRUST_LIB_PATH=${{ github.workspace }}/plug.app/rt/target/x86_64-pc-windows-msvc/release/tm_main.lib" -DCOMPILE_RUST_CORE=OFF -DCMAKE_BUILD_TYPE=Release
+      - name: Stage & Package Windows Release
+        run: python plug.cross/package_release.py --os windows --arch x64 --output-zip plugxel-windows-x64.zip
 
+      - name: Run Unified Test Suite (CI)
+        run: python tests/run.py --ci
 
-      - name: Compile plugxel executable
-        run: |
-          cmake --build plug.cross/windows/build
+      - name: Clean-Room Smoke Verify Windows Archive
+        run: python plug.cross/package_release.py --verify plugxel-windows-x64.zip --os windows --arch x64 --smoke-headless plug.cross/release/x64/plugxel-test-x64.exe
 
-      - name: Prepare Package
-        run: |
-          cp plug.cross/windows/build/plugxel.exe release_pkg/plugxel.exe
-          cp LICENSE release_pkg/LICENSE
-          cp README.md release_pkg/README.md
-          compress-archive -Path release_pkg/* -DestinationPath plugxel-windows-x64.zip
-
-      - name: Upload Windows Artifact
+      - name: Upload Windows Release Artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-asset
-          path: plugxel-windows-x64.zip
+          path: |
+            plugxel-windows-x64.zip
+            plugxel-windows-x64.zip.sha256
 
   build-linux:
-    name: Build Linux Release
+    name: Build & Verify Linux Release
     runs-on: ubuntu-latest
+    needs: preflight
+    env:
+      PLUGXEL_TOOLCHAIN: gcc-x64
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          targets: wasm32-unknown-unknown
+          toolchain: "1.100.1"
+          targets: wasm32-unknown-unknown, x86_64-unknown-linux-gnu
 
       - name: Install GTK4 Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev pkg-config ninja-build libx11-dev
+          sudo apt-get install -y libgtk-4-dev pkg-config ninja-build libx11-dev xvfb
 
-      - name: Build Rust Static Library
-        working-directory: plug.app/rt
-        run: cargo build --release --lib --target x86_64-unknown-linux-gnu
-
-      - name: Build WASM Plugins
+      - name: Build Production Host, Proxy & Plugins
         run: |
-          mkdir -p release_pkg/plugins
-          rustc --target wasm32-unknown-unknown --crate-type cdylib plug.app/rt/src_plugins/pTerm/pTerm.rs -o release_pkg/plugins/pTerm.wasm -C opt-level=z -C lto=true -C link-arg=--allow-undefined
-          cp plug.app/rt/src_plugins/plugin.toml release_pkg/plugins/plugin.toml
+          python plug.cross/linux/scripts/builder.py gcc-x64
+          mkdir -p plug.cross/release/x86_64
+          cp plug.cross/release/x64/plugxel-x64 plug.cross/release/x86_64/plugxel-x64
 
-      - name: Run CMake Configuration
+      - name: Run Release Packaging Unit Tests
+        run: python -m unittest tests/unit/test_release_packaging.py -v
+
+      - name: Stage & Package Linux Release
+        run: python plug.cross/package_release.py --os linux --arch x64 --output-zip plugxel-linux-x64.zip
+
+      - name: Run Unified Test Suite (CI)
         run: |
-          cmake -G Ninja -S plug.cross/linux -B plug.cross/linux/build "-DRUST_LIB_PATH=${{ github.workspace }}/plug.app/rt/target/x86_64-unknown-linux-gnu/release/libtm_main.a" -DCMAKE_BUILD_TYPE=Release
+          GDK_BACKEND=x11 xvfb-run --auto-servernum python tests/run.py --ci
 
-      - name: Compile plugxel executable
+      - name: Clean-Room Smoke Verify Linux Archive
         run: |
-          cmake --build plug.cross/linux/build
+          GDK_BACKEND=x11 xvfb-run --auto-servernum python plug.cross/package_release.py --verify plugxel-linux-x64.zip --os linux --arch x64 --smoke-headless plug.cross/release/x86_64/plugxel-test-x64
 
-      - name: Prepare Package
-        run: |
-          cp plug.cross/linux/build/plugxel release_pkg/plugxel
-          cp LICENSE release_pkg/LICENSE
-          cp README.md release_pkg/README.md
-          zip -r plugxel-linux-x64.zip release_pkg/*
-
-      - name: Upload Linux Artifact
+      - name: Upload Linux Release Artifact
         uses: actions/upload-artifact@v4
         with:
           name: linux-asset
-          path: plugxel-linux-x64.zip
+          path: |
+            plugxel-linux-x64.zip
+            plugxel-linux-x64.zip.sha256
 
   publish-release:
-    name: Publish Release to GitHub
+    name: Create Draft GitHub Release
     runs-on: ubuntu-latest
-    needs: [build-windows, build-linux]
+    needs: [preflight, build-windows, build-linux]
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
       - name: Download Windows Asset
         uses: actions/download-artifact@v4
         with:
@@ -127,13 +194,21 @@ jobs:
         with:
           name: linux-asset
 
+      - name: Generate Combined SHA256SUMS.txt
+        shell: bash
+        run: |
+          cat plugxel-windows-x64.zip.sha256 plugxel-linux-x64.zip.sha256 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           draft: true
-          prerelease: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
           files: |
             plugxel-windows-x64.zip
             plugxel-linux-x64.zip
+            SHA256SUMS.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

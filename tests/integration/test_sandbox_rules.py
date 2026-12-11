@@ -313,19 +313,23 @@ def main():
         plug_dir.mkdir()
 
         # find official wasm file matching hardcoded trust hash
-        canonical_wasm = project_root / "plugins" / "pTerm" / "pTerm.9ada6ad5b1026e126bfc212364d1ad9876c0d280b6477498d8a2220e99091f14"
-        if canonical_wasm.exists():
-            pterm_wasm = canonical_wasm
-        else:
-            pterm_src = [p for p in (project_root / "plugins" / "pTerm").glob("pTerm*") if p.is_file() and p.suffix not in (".hash", ".integrity", ".tmp")]
-            pterm_wasm = pterm_src[0]
+        pterm_pin_file = project_root / "plug.app" / "rt" / "pterm_hash.txt"
+        pinned_pterm_sha = pterm_pin_file.read_text(encoding="utf-8").strip().lower() if pterm_pin_file.exists() else ""
+        pterm_candidates = [
+            p for p in sorted((project_root / "plugins" / "pTerm").glob("pTerm*"))
+            if p.is_file() and p.suffix not in (".hash", ".integrity", ".tmp")
+        ]
+        pterm_wasm = next(
+            (p for p in pterm_candidates if hashlib.sha256(p.read_bytes()).hexdigest().lower() == pinned_pterm_sha),
+            pterm_candidates[0],
+        )
 
         # write pterm.toml containing permissions = ["host_exec", "host_add_tab", "host_set_tab_owner", "host_get_tab_label"]
         pterm_toml_path = plug_dir / "pTerm.toml"
         with open(pterm_toml_path, "w", encoding="utf-8") as f:
             f.write("""[plugin]
 name = "pTerm"
-version = "1.0.1"
+version = "1.0.2"
 author = "plugxel"
 api_version = "0.1.2a"
 permissions = ["host_exec", "host_add_tab", "host_set_tab_owner", "host_get_tab_label", "host_get_platform"]
@@ -336,7 +340,7 @@ permissions = ["host_exec", "host_add_tab", "host_set_tab_owner", "host_get_tab_
         with open(unified_toml, "w", encoding="utf-8") as f:
             f.write("""[[plugin]]
 name = "pTerm"
-version = "1.0.1"
+version = "1.0.2"
 author = "plugxel"
 api_version = "0.1.2a"
 permissions = ["host_exec", "host_add_tab", "host_set_tab_owner", "host_get_tab_label", "host_get_platform"]

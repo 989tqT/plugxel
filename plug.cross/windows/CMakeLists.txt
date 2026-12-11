@@ -89,7 +89,7 @@ if(MSVC)
         rust_core
         kernel32 user32 gdi32 advapi32 crypt32 shell32 ole32 oleaut32 uuid
         psapi shlwapi ws2_32 userenv ntdll iphlpapi bcrypt secur32 dbghelp
-        comctl32 urlmon wininet msimg32
+        comctl32 urlmon wininet msimg32 synchronization
     )
 else()
     target_compile_options(plugxel PRIVATE -Os -ffunction-sections -fdata-sections -flto)
@@ -97,6 +97,23 @@ else()
     
     if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         target_link_options(plugxel PRIVATE -fuse-ld=lld)
+    endif()
+
+    find_library(SYNC_LIB NAMES synchronization)
+    if(NOT SYNC_LIB)
+        find_program(RUSTC_EXECUTABLE rustc)
+        if(RUSTC_EXECUTABLE)
+            execute_process(
+                COMMAND "${RUSTC_EXECUTABLE}" --print sysroot
+                OUTPUT_VARIABLE RUSTC_SYSROOT
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+            )
+            find_library(SYNC_LIB NAMES synchronization
+                PATHS "${RUSTC_SYSROOT}/lib/rustlib/x86_64-pc-windows-gnu/lib/self-contained"
+                      "${RUSTC_SYSROOT}/lib/rustlib/i686-pc-windows-gnu/lib/self-contained"
+                NO_DEFAULT_PATH
+            )
+        endif()
     endif()
 
     target_link_libraries(plugxel PRIVATE
@@ -107,6 +124,11 @@ else()
         comctl32 urlmon wininet msimg32
         ntdll
     )
+    if(SYNC_LIB)
+        target_link_libraries(plugxel PRIVATE "${SYNC_LIB}")
+    else()
+        target_link_libraries(plugxel PRIVATE synchronization)
+    endif()
 endif()
 
 option(COMPILE_RUST_CORE "Automatically compile the Rust library core inside the build" ON)

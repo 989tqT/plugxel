@@ -99,6 +99,28 @@ def build(toolchain_name=None, headless_test=False):
     resolved_rustc = shutil.which(rustc_exe, path=env.get("PATH"))
     if resolved_rustc:
         import hashlib
+        import json
+        import tomllib
+
+        manifest_entries = {}
+        src_toml = os.path.join(src_plugins_dir, "plugin.toml")
+        if os.path.exists(src_toml):
+            with open(src_toml, "rb") as tf:
+                toml_data = tomllib.load(tf)
+            for entry in toml_data.get("plugin", []):
+                if "name" in entry:
+                    manifest_entries[entry["name"]] = entry
+
+        def _calc_permissions_hash(entry):
+            perms = sorted(entry.get("permissions", []))
+            cmds = sorted(
+                entry.get("allowed_commands", []),
+                key=lambda c: (c.get("path", ""), c.get("args_pattern", "")),
+            )
+            snapshot = {"permissions": perms, "allowed_commands": cmds}
+            raw = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            return hashlib.sha256(raw).hexdigest()
+
         for root, dirs, files in os.walk(src_plugins_dir):
             # prune hidden dirs, cargo build/target artifacts, and companion cargo crates
             dirs[:] = [
@@ -127,27 +149,45 @@ def build(toolchain_name=None, headless_test=False):
                 with open(out_hash, "w") as hf:
                     hf.write(hash_val)
 
+                with open(out_wasm, "rb") as wf:
+                    wasm_bytes = wf.read()
+                computed_sha = hashlib.sha256(wasm_bytes).hexdigest()
+                perms_hash = _calc_permissions_hash(manifest_entries.get(name, {}))
+                integrity_lines = f'wasm_sha256 = "{computed_sha}"\npermissions_hash = "{perms_hash}"\n'
+                with open(os.path.join(plugin_out_dir, f"{name}.integrity"), "w") as inf:
+                    inf.write(integrity_lines)
+
                 if name == "pTerm":
-                    with open(out_wasm, "rb") as wf:
-                        wasm_bytes = wf.read()
-                    pterm_sha = hashlib.sha256(wasm_bytes).hexdigest()
                     hash_file_path = os.path.join(RUST_APP_DIR, "pterm_hash.txt")
-                    with open(hash_file_path, "w") as hf:
-                        hf.write(pterm_sha)
-                    print(f"[WASM] Updated pTerm hardcoded trust hash: {pterm_sha}")
+                    pinned_hash = ""
+                    if os.path.exists(hash_file_path):
+                        with open(hash_file_path, "r") as hf:
+                            pinned_hash = hf.read().strip()
+                    if not pinned_hash:
+                        with open(hash_file_path, "w") as hf:
+                            hf.write(computed_sha)
+                        pinned_hash = computed_sha
+                    else:
+                        os.utime(hash_file_path, None)
+                    if pinned_hash != computed_sha:
+                        print(
+                            f"[SECURITY-WARN] Compiled pTerm SHA-256 ({computed_sha}) mismatches pinned "
+                            f"pterm_hash.txt ({pinned_hash}). Reconcile P1 pins + Minisign registry before release."
+                        )
+                    else:
+                        print(f"[WASM] Verified pTerm trust hash matches pterm_hash.txt: {pinned_hash}")
                 elif name == "pYTB-adblock":
-                    with open(out_wasm, "rb") as wf:
-                        wasm_bytes = wf.read()
-                    pytb_sha = hashlib.sha256(wasm_bytes).hexdigest()
                     shutil.copy2(out_wasm, os.path.join(plugin_out_dir, name))
                     hash_file_path = os.path.join(RUST_APP_DIR, "pYTB_adblock_hash.txt")
-                    with open(hash_file_path, "w") as hf:
-                        hf.write(pytb_sha)
-                    with open(os.path.join(plugin_out_dir, f"{name}.integrity"), "w") as inf:
-                        inf.write(f'wasm_sha256 = "{pytb_sha}"\n')
-                    print(f"[WASM] Updated pYTB-adblock hardcoded trust hash: {pytb_sha}")
+                    if os.path.exists(hash_file_path):
+                        with open(hash_file_path, "r") as hf:
+                            if hf.read().strip() != computed_sha:
+                                print(
+                                    f"[SECURITY-WARN] Compiled pYTB-adblock SHA-256 ({computed_sha}) differs from "
+                                    f"pYTB_adblock_hash.txt; verify signed registry alignment."
+                                )
+                    print(f"[WASM] Updated pYTB-adblock trust hash: {computed_sha}")
         
-        src_toml = os.path.join(src_plugins_dir, "plugin.toml")
         dst_toml = os.path.join(plugins_dir, "plugin.toml")
         if os.path.exists(src_toml):
             shutil.copy2(src_toml, dst_toml)
@@ -254,9 +294,5 @@ if __name__ == "__main__":
     parser.add_argument("--headless-test", action="store_true", help="Build with headless test mode")
     args = parser.parse_args()
 
-    if args.toolchain:
-        build(args.toolchain, headless_test=args.headless_test)
-    elif args.headless_test:
-        build(headless_test=True)
-    else:
-        build()
+    selected_tc = args.toolchain or os.environ.get("PLUGXEL_TOOLCHAIN")
+    build(selected_tc, headless_test=args.headless_test)
